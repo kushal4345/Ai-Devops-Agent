@@ -2,7 +2,7 @@ const { Worker } = require('bullmq');
 const { redisConnection } = require('./jobQueue');
 const prisma = require('../utils/prismaClient');
 const { Sandbox } = require('@e2b/code-interpreter');
-const { runAgent, parseTestCounts } = require('./aiAgent');
+const { runAgent, parseTestCounts, runSandboxCommand, REPO_DIR } = require('./aiAgent');
 const { createPullRequest } = require('../services/githubService');
 
 const LOG_TTL_SECONDS = 60 * 60 * 24; // 24 hours
@@ -23,19 +23,21 @@ const appendJobLog = async (jobId, message, level = 'info') => {
 };
 
 const detectProjectCommands = async (sandbox) => {
-  const check = await sandbox.commands.run(
-    'cd /workspace/repo && ls -1 package.json requirements.txt pyproject.toml go.mod 2>/dev/null || true'
+  const check = await runSandboxCommand(
+    sandbox,
+    `cd ${REPO_DIR} && ls -1 package.json requirements.txt pyproject.toml go.mod 2>/dev/null || true`
   );
   const files = (check.stdout || '').split('\n').map((f) => f.trim());
 
   if (files.includes('package.json')) {
-    const pkgCheck = await sandbox.commands.run(
-      `node -e "const p=require('/workspace/repo/package.json'); console.log(JSON.stringify({hasTest: !!(p.scripts && p.scripts.test && !p.scripts.test.includes('no test specified')), hasBuild: !!(p.scripts && p.scripts.build)}))"`
+    const pkgCheck = await runSandboxCommand(
+      sandbox,
+      `node -e "const p=require('${REPO_DIR}/package.json'); console.log(JSON.stringify({hasTest: !!(p.scripts && p.scripts.test && !p.scripts.test.includes('no test specified')), hasBuild: !!(p.scripts && p.scripts.build)}))"`
     );
     let info = { hasTest: false, hasBuild: false };
     try {
       info = JSON.parse((pkgCheck.stdout || '').trim());
-    } catch {}
+    } catch { }
 
     if (info.hasTest) {
       return { language: 'Node.js', installCmd: 'npm install', testCmd: 'npm test', hasTests: true };
@@ -96,11 +98,16 @@ const jobWorker = new Worker(
 
       try {
         await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${branch})...`);
-        const cloneRes = await sandbox.commands.run(
-          `git clone --branch "${branch}" --single-branch "${cloneUrl}" /workspace/repo`
+        const cloneRes = await runSandboxCommand(
+          sandbox,
+          `git clone --branch "${branch}" --single-branch "${cloneUrl}" ${REPO_DIR}`
         );
         if (cloneRes.exitCode !== 0) {
-          throw new Error(`Git clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
+          const safeErr = (cloneRes.stderr || cloneRes.stdout || 'Unknown git clone error').replace(
+            /x-access-token:[^@]+@/g,
+            'x-access-token:***@'
+          );
+          throw new Error(`Git clone failed: ${safeErr}`);
         }
 
         await prisma.job.update({
@@ -113,7 +120,7 @@ const jobWorker = new Worker(
           `Detected ${language} project${hasTests ? '' : ' (no test suite found — running build/syntax check)'}. Installing dependencies (${installCmd})...`
         );
 
-        const installRes = await sandbox.commands.run(`cd /workspace/repo && ${installCmd}`);
+        const installRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${installCmd}`);
         if (installRes.exitCode !== 0) {
           await appendJobLog(jobId, `Dependency install warning: ${(installRes.stderr || '').slice(0, 300)}`, 'warning');
         }
@@ -125,10 +132,10 @@ const jobWorker = new Worker(
         await appendJobLog(jobId, `Running initial test suite (${testCmd})...`);
 
         const startTime = Date.now();
-        const execution = await sandbox.commands.run(`cd /workspace/repo && ${testCmd}`);
+        const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCmd}`);
         const durationMs = Date.now() - startTime;
         const initialLogs = `${execution.stdout || ''}\n${execution.stderr || ''}`.trim();
-        let isFixed = execution.exitCode === 0 && !execution.error;
+        let isFixed = execution.exitCode === 0;
         const initialCounts = parseTestCounts(initialLogs, isFixed);
 
         // Record initial attempt + test run in PostgreSQL
@@ -233,21 +240,23 @@ const jobWorker = new Worker(
           const fixBranch = `autoops/fix-${jobId.slice(0, 8)}`;
           await appendJobLog(jobId, `Committing fixes to branch "${fixBranch}" and opening Pull Request...`);
 
-          await sandbox.commands.run(
-            `cd /workspace/repo && git config user.name "AutoOps AI" && git config user.email "autoops@antigravity.dev"`
+          await runSandboxCommand(
+            sandbox,
+            `cd ${REPO_DIR} && git config user.name "AutoOps AI" && git config user.email "autoops@antigravity.dev"`
           );
-          await sandbox.commands.run(`cd /workspace/repo && git checkout -b "${fixBranch}"`);
-          await sandbox.commands.run(`cd /workspace/repo && git add -A`);
+          await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git checkout -b "${fixBranch}"`);
+          await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git add -A`);
 
-          const commitRes = await sandbox.commands.run(
-            `cd /workspace/repo && git commit -m "fix: resolve failing tests via AutoOps AI"`
+          const commitRes = await runSandboxCommand(
+            sandbox,
+            `cd ${REPO_DIR} && git commit -m "fix: resolve failing tests via AutoOps AI"`
           );
 
           if (commitRes.exitCode === 0) {
-            const shaRes = await sandbox.commands.run(`cd /workspace/repo && git rev-parse HEAD`);
+            const shaRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git rev-parse HEAD`);
             const commitSha = (shaRes.stdout || '').trim();
 
-            const pushRes = await sandbox.commands.run(`cd /workspace/repo && git push origin "${fixBranch}"`);
+            const pushRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git push origin "${fixBranch}"`);
             if (pushRes.exitCode === 0) {
               const [owner, repoName] = repo.fullName.split('/');
               const fileList = modifiedFiles.map((f) => `- \`${f.filePath}\`: ${f.description}`).join('\n');

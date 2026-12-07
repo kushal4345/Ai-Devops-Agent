@@ -6,6 +6,29 @@ const { z } = require("zod");
 const { HumanMessage, SystemMessage } = require("@langchain/core/messages");
 
 const MAX_ATTEMPTS = 5;
+const REPO_DIR = "/home/user/repo";
+
+/**
+ * Run a command in E2B sandbox without throwing on non-zero exit codes.
+ */
+const runSandboxCommand = async (sandbox, command) => {
+  try {
+    const res = await sandbox.commands.run(command);
+    return {
+      exitCode: res.exitCode ?? 0,
+      stdout: res.stdout || "",
+      stderr: res.stderr || "",
+      error: res.error || null,
+    };
+  } catch (err) {
+    return {
+      exitCode: err.exitCode ?? 1,
+      stdout: err.stdout || "",
+      stderr: err.stderr || err.message || "",
+      error: err,
+    };
+  }
+};
 
 /**
  * Parse basic test counts from common test runner outputs (Jest, Vitest, Pytest, Go).
@@ -78,10 +101,10 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
   const readDirTool = new DynamicStructuredTool({
     name: "list_directory",
     description: "List files in a directory to explore the codebase",
-    schema: z.object({ path: z.string().default("/workspace/repo") }),
+    schema: z.object({ path: z.string().default(REPO_DIR) }),
     func: async ({ path }, config) => {
       const sandbox = config.configurable.sandbox;
-      const result = await sandbox.commands.run(`ls -la "${path}"`);
+      const result = await runSandboxCommand(sandbox, `ls -la "${path}"`);
       return result.stdout || result.stderr || "(empty directory)";
     },
   });
@@ -92,7 +115,7 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
     schema: z.object({ path: z.string() }),
     func: async ({ path }, config) => {
       const sandbox = config.configurable.sandbox;
-      const result = await sandbox.commands.run(`cat "${path}"`);
+      const result = await runSandboxCommand(sandbox, `cat "${path}"`);
       return result.stdout || result.stderr || "(empty file)";
     },
   });
@@ -118,11 +141,11 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
 
   const runCommandTool = new DynamicStructuredTool({
     name: "run_command",
-    description: "Run a shell command inside /workspace/repo (e.g., targeted test, linter, or git diff)",
+    description: `Run a shell command inside ${REPO_DIR} (e.g., targeted test, linter, or git diff)`,
     schema: z.object({ command: z.string() }),
     func: async ({ command }, config) => {
       const sandbox = config.configurable.sandbox;
-      const result = await sandbox.commands.run(`cd /workspace/repo && ${command}`);
+      const result = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${command}`);
       const output = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
       return output.slice(0, 4000) || `Command exited with code ${result.exitCode}`;
     },
@@ -141,7 +164,7 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
     }).bindTools(tools);
 
     const systemPrompt = new SystemMessage(
-      `You are an expert DevOps AI. The tests in /workspace/repo are failing.
+      `You are an expert DevOps AI. The tests in ${REPO_DIR} are failing.
 Read the test logs carefully.
 Use your tools (list_directory, read_file, write_file, run_command) to explore the codebase, read files, and write minimal, accurate fixes.
 When you believe the issue is fixed, stop calling tools so the test suite can run and verify.
@@ -159,11 +182,11 @@ Current Test Logs:\n${state.testLogs.slice(-3000)}`
     const sandbox = state.sandbox;
 
     const startTime = Date.now();
-    const execution = await sandbox.commands.run(`cd /workspace/repo && ${testCommand}`);
+    const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCommand}`);
     const durationMs = Date.now() - startTime;
 
     const logs = `${execution.stdout || ""}\n${execution.stderr || ""}`.trim();
-    const passed = execution.exitCode === 0 && !execution.error;
+    const passed = execution.exitCode === 0;
     const counts = parseTestCounts(logs, passed);
 
     await log(
@@ -273,4 +296,4 @@ const runAgent = async (sandbox, options = {}) => {
   };
 };
 
-module.exports = { runAgent, parseTestCounts };
+module.exports = { runAgent, parseTestCounts, runSandboxCommand, REPO_DIR };
