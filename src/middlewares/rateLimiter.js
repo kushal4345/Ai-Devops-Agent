@@ -7,6 +7,10 @@ const redisClient = process.env.REDIS_URL
   ? new Redis(process.env.REDIS_URL)
   : new Redis({ host: 'localhost', port: 6379 });
 
+redisClient.on('error', (err) => {
+  console.error('[RateLimiter Redis] Error:', err.message);
+});
+
 // ================================================================
 // GUARD 1: The IP-Based Limiter (For Login Routes)
 // ================================================================

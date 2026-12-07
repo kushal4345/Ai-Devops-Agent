@@ -46,7 +46,22 @@ const getUserProfile = async (accessToken) => {
   };
 };
 
+const createPullRequest = async ({ token, owner, repo, title, body, head, base }) => {
+  const { data } = await axios.post(
+    `https://api.github.com/repos/${owner}/${repo}/pulls`,
+    { title, body, head, base },
+    {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github.v3+json',
+      },
+    }
+  );
+  return data;
+};
+
 module.exports = {
   getAccessToken,
   getUserProfile,
+  createPullRequest,
 };

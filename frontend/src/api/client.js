@@ -1,6 +1,6 @@
 import axios from 'axios';
 
-const BACKEND_URL = 'http://localhost:3000'; // Hardcoded for local dev based on GITHUB_CALLBACK_URL
+const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3000';
 
 export const apiClient = axios.create({
   baseURL: `${BACKEND_URL}/api`,
@@ -27,9 +27,10 @@ apiClient.interceptors.response.use(
 
         const newAccessToken = res.data.accessToken;
 
-        // Note: The AuthContext manages the token globally, but we could 
-        // inject it into the headers here if we used Authorization headers.
-        // For now, if refresh succeeds, we just retry the request.
+        apiClient.defaults.headers.common['Authorization'] = `Bearer ${newAccessToken}`;
+        originalRequest.headers = originalRequest.headers || {};
+        originalRequest.headers['Authorization'] = `Bearer ${newAccessToken}`;
+
         return apiClient(originalRequest);
         
       } catch (refreshError) {

@@ -1,111 +1,310 @@
 const { Worker } = require('bullmq');
 const { redisConnection } = require('./jobQueue');
-const { PrismaClient } = require('@prisma/client');
-const fs = require('fs').promises;
-const path = require('path');
-const os = require('os');
-const simpleGit = require('simple-git');
-const Docker = require('dockerode')
+const prisma = require('../utils/prismaClient');
+const { Sandbox } = require('@e2b/code-interpreter');
+const { runAgent, parseTestCounts } = require('./aiAgent');
+const { createPullRequest } = require('../services/githubService');
 
-const prisma = new PrismaClient();
-const docker = new Docker(); // Connects to local Docker Desktop by default
+const LOG_TTL_SECONDS = 60 * 60 * 24; // 24 hours
 
-// This worker listens to the 'JobQueue' in Redis.
-// Every time a new job lands in the queue, this function runs.
-const jobWorker = new Worker('JobQueue', async (job) => {
-  const { jobId, repositoryId, branch } = job.data;
-
-  console.log(`[JobWorker] Picked up job ${jobId} for repo ${repositoryId} on branch ${branch}`);
-
+const appendJobLog = async (jobId, message, level = 'info') => {
   try {
-    // Step 1: Mark the job as CLONING in PostgreSQL
-    await prisma.job.update({
-      where: { id: jobId },
-      data: { status: 'CLONING', startedAt: new Date() },
+    const entry = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level,
+      message,
     });
-
-    console.log(`[JobWorker] Job ${jobId} status → CLONING`);
-
-    // --- 1. Clone the repository using simple-git ---
-    const baseDir = os.tmpdir();
-    const repoPath = path.join(baseDir, 'autoops-jobs', `job-${jobId}`);
-
-    // Create directory recursively
-    await fs.mkdir(repoPath, { recursive: true });
-
-    const git = simpleGit();
-
-    // Fetch repository URL from DB (Assumes a Repository model with 'url' exists)
-    const repo = await prisma.repository.findUnique({ where: { id: repositoryId } });
-    const cloneUrl = repo ? repo.url : `https://github.com/placeholder-url.git`; // Fallback to avoid crashing
-
-    console.log(`[JobWorker] Cloning ${cloneUrl} into ${repoPath}...`);
-    // Uncomment when ready with real URLs:
-    // await git.clone(cloneUrl, repoPath);
-
-    // Step 2: Mark the job as RUNNING_TESTS
-    await prisma.job.update({
-      where: { id: jobId },
-      data: { status: 'RUNNING_TESTS' },
-    });
-    console.log(`[JobWorker] Job ${jobId} status → RUNNING_TESTS`);
-
-    // --- 2. Create and run Docker container ---
-    console.log(`[JobWorker] Creating Docker container for job ${jobId}...`);
-    const container = await docker.createContainer({
-      Image: 'node:20-slim',
-      Cmd: ['/bin/sh', '-c', 'npm install && npm test'],
-      HostConfig: {
-        Binds: [`${repoPath}:/app`]
-      },
-      WorkingDir: '/app'
-    });
-
-    await container.start();
-
-    // Wait for the container to finish running the commands
-    const result = await container.wait();
-
-    // Fetch the raw logs
-    const logBuffer = await container.logs({ stdout: true, stderr: true });
-    const logs = logBuffer.toString('utf-8');
-
-    console.log(`[JobWorker] Tests finished with exit code ${result.StatusCode}`);
-
-    // If exit code is not 0, the tests failed.
-    if (result.StatusCode !== 0) {
-      throw new Error(`Tests failed. Logs: ${logs.substring(0, 500)}...`);
-    }
-
-    // Step 2: Mark the job as SUCCESS when done
-    await prisma.job.update({
-      where: { id: jobId },
-      data: { status: 'SUCCESS', completedAt: new Date() },
-    });
-
-    console.log(`[JobWorker] Job ${jobId} completed successfully!`);
-
+    const key = `job:${jobId}:logs`;
+    await redisConnection.rpush(key, entry);
+    await redisConnection.expire(key, LOG_TTL_SECONDS);
   } catch (err) {
-    console.error(`[JobWorker] Job ${jobId} failed: ${err.message}`);
-
-    // If anything crashes, mark the job as FAILED in PostgreSQL
-    await prisma.job.update({
-      where: { id: jobId },
-      data: { status: 'FAILED', completedAt: new Date() },
-    });
-
-    throw err; // Re-throw so BullMQ knows the job failed and can retry
+    console.error(`[JobWorker] Failed to write Redis log for ${jobId}:`, err.message);
   }
+};
 
-}, { connection: redisConnection });
+const detectProjectCommands = async (sandbox) => {
+  const check = await sandbox.commands.run(
+    'cd /workspace/repo && ls -1 package.json requirements.txt pyproject.toml go.mod 2>/dev/null || true'
+  );
+  const files = (check.stdout || '').split('\n').map((f) => f.trim());
 
-// Event Listeners
+  if (files.includes('package.json')) {
+    const pkgCheck = await sandbox.commands.run(
+      `node -e "const p=require('/workspace/repo/package.json'); console.log(JSON.stringify({hasTest: !!(p.scripts && p.scripts.test && !p.scripts.test.includes('no test specified')), hasBuild: !!(p.scripts && p.scripts.build)}))"`
+    );
+    let info = { hasTest: false, hasBuild: false };
+    try {
+      info = JSON.parse((pkgCheck.stdout || '').trim());
+    } catch {}
+
+    if (info.hasTest) {
+      return { language: 'Node.js', installCmd: 'npm install', testCmd: 'npm test', hasTests: true };
+    }
+    if (info.hasBuild) {
+      return { language: 'Node.js', installCmd: 'npm install', testCmd: 'npm run build', hasTests: false };
+    }
+    return {
+      language: 'Node.js',
+      installCmd: 'npm install',
+      testCmd: 'find . -maxdepth 3 -name "*.js" -not -path "./node_modules/*" -exec node --check {} +',
+      hasTests: false,
+    };
+  }
+  if (files.includes('requirements.txt') || files.includes('pyproject.toml')) {
+    const installCmd = files.includes('requirements.txt') ? 'pip install -r requirements.txt' : 'pip install -e .';
+    return { language: 'Python', installCmd, testCmd: 'pytest' };
+  }
+  if (files.includes('go.mod')) {
+    return { language: 'Go', installCmd: 'go mod download', testCmd: 'go test ./...' };
+  }
+  return { language: 'Node.js', installCmd: 'npm install', testCmd: 'npm test' };
+};
+
+const jobWorker = new Worker(
+  'JobQueue',
+  async (job) => {
+    const { jobId, repositoryId, branch } = job.data;
+
+    console.log(`[JobWorker] Picked up job ${jobId} for repo ${repositoryId} on branch ${branch}`);
+    await appendJobLog(jobId, `Picked up job for branch "${branch}".`);
+
+    try {
+      await prisma.job.update({
+        where: { id: jobId },
+        data: { status: 'CLONING', startedAt: new Date() },
+      });
+
+      const repo = await prisma.repository.findUnique({
+        where: { id: repositoryId },
+        include: {
+          user: { select: { githubAccessToken: true, username: true } },
+        },
+      });
+
+      if (!repo) {
+        throw new Error(`Repository ${repositoryId} not found.`);
+      }
+
+      const token = repo.user?.githubAccessToken;
+      const encodedFullName = repo.fullName.split('/').map(encodeURIComponent).join('/');
+      const cloneUrl = token
+        ? `https://x-access-token:${token}@github.com/${encodedFullName}.git`
+        : `${encodeURI(repo.htmlUrl)}.git`;
+
+      await appendJobLog(jobId, `Initializing E2B Cloud Sandbox for ${repo.fullName}...`);
+      const sandbox = await Sandbox.create();
+
+      try {
+        await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${branch})...`);
+        const cloneRes = await sandbox.commands.run(
+          `git clone --branch "${branch}" --single-branch "${cloneUrl}" /workspace/repo`
+        );
+        if (cloneRes.exitCode !== 0) {
+          throw new Error(`Git clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
+        }
+
+        await prisma.job.update({
+          where: { id: jobId },
+          data: { status: 'ANALYZING' },
+        });
+        const { language, installCmd, testCmd, hasTests = true } = await detectProjectCommands(sandbox);
+        await appendJobLog(
+          jobId,
+          `Detected ${language} project${hasTests ? '' : ' (no test suite found — running build/syntax check)'}. Installing dependencies (${installCmd})...`
+        );
+
+        const installRes = await sandbox.commands.run(`cd /workspace/repo && ${installCmd}`);
+        if (installRes.exitCode !== 0) {
+          await appendJobLog(jobId, `Dependency install warning: ${(installRes.stderr || '').slice(0, 300)}`, 'warning');
+        }
+
+        await prisma.job.update({
+          where: { id: jobId },
+          data: { status: 'TESTING' },
+        });
+        await appendJobLog(jobId, `Running initial test suite (${testCmd})...`);
+
+        const startTime = Date.now();
+        const execution = await sandbox.commands.run(`cd /workspace/repo && ${testCmd}`);
+        const durationMs = Date.now() - startTime;
+        const initialLogs = `${execution.stdout || ''}\n${execution.stderr || ''}`.trim();
+        let isFixed = execution.exitCode === 0 && !execution.error;
+        const initialCounts = parseTestCounts(initialLogs, isFixed);
+
+        // Record initial attempt + test run in PostgreSQL
+        await prisma.jobAttempt.create({
+          data: {
+            jobId,
+            attemptNumber: 1,
+            status: isFixed ? 'SUCCESS' : 'FAILED',
+            failureType: isFixed ? null : 'TEST_FAILURE',
+            errorSummary: isFixed ? null : initialLogs.slice(-1000),
+            completedAt: new Date(),
+            testRuns: {
+              create: {
+                totalTests: initialCounts.totalTests,
+                passedTests: initialCounts.passedTests,
+                failedTests: initialCounts.failedTests,
+                skippedTests: initialCounts.skippedTests,
+                durationMs,
+                status: isFixed ? 'PASSED' : 'FAILED',
+              },
+            },
+          },
+        });
+
+        await prisma.job.update({
+          where: { id: jobId },
+          data: { attemptCount: 1 },
+        });
+
+        await appendJobLog(
+          jobId,
+          `Initial tests ${isFixed ? 'PASSED' : 'FAILED'} (${initialCounts.passedTests}/${initialCounts.totalTests} passed, ${durationMs}ms).`,
+          isFixed ? 'success' : 'warning'
+        );
+
+        let modifiedFiles = [];
+
+        if (!isFixed) {
+          await prisma.job.update({
+            where: { id: jobId },
+            data: { status: 'FIXING' },
+          });
+          await appendJobLog(jobId, 'Invoking LangGraph AI Agent to diagnose and fix failures...', 'warning');
+
+          let attemptOffset = 1;
+          const finalState = await runAgent(sandbox, {
+            testCommand: testCmd,
+            initialLogs,
+            onLog: (msg, level) => appendJobLog(jobId, msg, level),
+            onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, modifiedFiles: files }) => {
+              const dbAttemptNumber = attemptOffset + attemptNumber;
+              await prisma.jobAttempt.create({
+                data: {
+                  jobId,
+                  attemptNumber: dbAttemptNumber,
+                  status: passed ? 'SUCCESS' : 'FAILED',
+                  failureType: passed ? null : 'TEST_FAILURE',
+                  errorSummary: passed ? null : logs.slice(-1000),
+                  completedAt: new Date(),
+                  testRuns: {
+                    create: {
+                      totalTests: counts.totalTests,
+                      passedTests: counts.passedTests,
+                      failedTests: counts.failedTests,
+                      skippedTests: counts.skippedTests,
+                      durationMs: runMs,
+                      status: passed ? 'PASSED' : 'FAILED',
+                    },
+                  },
+                  aiFixes: {
+                    create: files.map((f) => ({
+                      filePath: f.filePath,
+                      description: f.description,
+                      status: passed ? 'APPLIED' : 'FAILED',
+                    })),
+                  },
+                },
+              });
+
+              await prisma.job.update({
+                where: { id: jobId },
+                data: { attemptCount: dbAttemptNumber },
+              });
+            },
+          });
+
+          isFixed = finalState.isFixed;
+          modifiedFiles = finalState.modifiedFiles || [];
+        }
+
+        if (!isFixed) {
+          throw new Error('AI failed to fix tests after maximum attempts.');
+        }
+
+        // Commit, push, and open PR if fixes were applied and GitHub token is present
+        if (modifiedFiles.length > 0 && token) {
+          await prisma.job.update({
+            where: { id: jobId },
+            data: { status: 'VERIFYING' },
+          });
+
+          const fixBranch = `autoops/fix-${jobId.slice(0, 8)}`;
+          await appendJobLog(jobId, `Committing fixes to branch "${fixBranch}" and opening Pull Request...`);
+
+          await sandbox.commands.run(
+            `cd /workspace/repo && git config user.name "AutoOps AI" && git config user.email "autoops@antigravity.dev"`
+          );
+          await sandbox.commands.run(`cd /workspace/repo && git checkout -b "${fixBranch}"`);
+          await sandbox.commands.run(`cd /workspace/repo && git add -A`);
+
+          const commitRes = await sandbox.commands.run(
+            `cd /workspace/repo && git commit -m "fix: resolve failing tests via AutoOps AI"`
+          );
+
+          if (commitRes.exitCode === 0) {
+            const shaRes = await sandbox.commands.run(`cd /workspace/repo && git rev-parse HEAD`);
+            const commitSha = (shaRes.stdout || '').trim();
+
+            const pushRes = await sandbox.commands.run(`cd /workspace/repo && git push origin "${fixBranch}"`);
+            if (pushRes.exitCode === 0) {
+              const [owner, repoName] = repo.fullName.split('/');
+              const fileList = modifiedFiles.map((f) => `- \`${f.filePath}\`: ${f.description}`).join('\n');
+              const pr = await createPullRequest({
+                token,
+                owner,
+                repo: repoName,
+                title: `fix: AutoOps AI test fixes (${branch})`,
+                body: `Automated test fixes generated by AutoOps AI for job \`${jobId}\`.\n\n### Modified Files\n${fileList}`,
+                head: fixBranch,
+                base: branch,
+              });
+
+              await prisma.aIFix.updateMany({
+                where: { jobAttempt: { jobId }, commitSha: null },
+                data: { commitSha },
+              });
+
+              await appendJobLog(jobId, `Pull Request created: ${pr.html_url}`, 'success');
+            } else {
+              await appendJobLog(jobId, `Warning: Could not push fix branch (${pushRes.stderr})`, 'warning');
+            }
+          }
+        }
+
+        await appendJobLog(jobId, 'Tests passed! Job completed successfully.', 'success');
+      } finally {
+        await sandbox.kill();
+      }
+
+      await prisma.job.update({
+        where: { id: jobId },
+        data: { status: 'SUCCESS', completedAt: new Date() },
+      });
+
+      console.log(`[JobWorker] Job ${jobId} completed successfully!`);
+    } catch (err) {
+      console.error(`[JobWorker] Job ${jobId} failed: ${err.message}`);
+      await appendJobLog(jobId, `Pipeline failed: ${err.message}`, 'error');
+
+      await prisma.job.update({
+        where: { id: jobId },
+        data: { status: 'FAILED', completedAt: new Date() },
+      });
+
+      throw err;
+    }
+  },
+  { connection: redisConnection }
+);
+
 jobWorker.on('completed', (job) => {
-  console.log(`[JobWorker] ✅ Job ${job.id} finished successfully!`);
+  console.log(`[JobWorker] Job ${job.id} finished successfully!`);
 });
 
 jobWorker.on('failed', (job, err) => {
-  console.error(`[JobWorker] ❌ Job ${job.id} failed: ${err.message}`);
+  console.error(`[JobWorker] Job ${job.id} failed: ${err.message}`);
 });
 
-module.exports = { jobWorker };
+module.exports = { jobWorker, detectProjectCommands, appendJobLog };

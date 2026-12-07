@@ -1,7 +1,5 @@
-const { PrismaClient } = require('@prisma/client');
-const { jobQueue } = require('../workers/jobQueue');
-
-const prisma = new PrismaClient();
+const prisma = require('../utils/prismaClient');
+const { jobQueue, redisConnection } = require('../workers/jobQueue');
 
 // POST /api/jobs
 // Called when the user selects a repository and clicks "Start Analysis"
@@ -84,8 +82,15 @@ const getJobStatus = async (req, res) => {
     const job = await prisma.job.findFirst({
       where: { id: jobId, userId }, // Only allow users to see their own jobs
       include: {
-        repository: { select: { name: true, fullName: true } }, // Include repo name
-        jobAttempts: true, // Include all fix attempts
+        repository: { select: { name: true, fullName: true, htmlUrl: true } },
+        jobAttempts: {
+          orderBy: { attemptNumber: 'asc' },
+          include: {
+            testRuns: true,
+            aiFixes: true,
+          },
+        },
+        ciRuns: true,
       },
     });
 
@@ -93,7 +98,21 @@ const getJobStatus = async (req, res) => {
       return res.status(404).json({ error: 'Job not found.' });
     }
 
-    return res.json(job);
+    let logs = [];
+    try {
+      const rawLogs = await redisConnection.lrange(`job:${jobId}:logs`, 0, -1);
+      logs = rawLogs.map((entry) => {
+        try {
+          return JSON.parse(entry);
+        } catch {
+          return { timestamp: null, level: 'info', message: entry };
+        }
+      });
+    } catch (redisErr) {
+      console.error('[JobController] Failed to read Redis logs:', redisErr.message);
+    }
+
+    return res.json({ ...job, logs });
   } catch (err) {
     console.error('[JobController] Error fetching job status:', err);
     return res.status(500).json({ error: 'Failed to fetch job status.' });

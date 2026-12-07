@@ -99,7 +99,7 @@ const sendWelcomeEmail = async (email, username) => {
 
 
       from: 'Acme <onboarding@resend.dev>',
-      to: ["kushalsharm4345@gmail.com"],
+      to: [email],
       subject: 'Welcome to Ai DevOps Agent',
       html: htmlContent,
     });

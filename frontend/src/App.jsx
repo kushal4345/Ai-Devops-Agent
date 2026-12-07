@@ -2,6 +2,7 @@ import React from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import HomePage, { FeaturesPage, HowItWorksPage, PreviewPage } from './pages/HomePage';
 import Dashboard from './pages/Dashboard';
+import JobTracker from './pages/JobTracker';
 import PublicLayout from './components/PublicLayout';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import './index.css';
@@ -37,6 +38,14 @@ function App() {
             element={
               <ProtectedRoute>
                 <Dashboard />
+              </ProtectedRoute>
+            } 
+          />
+          <Route 
+            path="/jobs/:jobId" 
+            element={
+              <ProtectedRoute>
+                <JobTracker />
               </ProtectedRoute>
             } 
           />

@@ -68,7 +68,8 @@ export const AuthProvider = ({ children }) => {
 
   const login = () => {
     // Redirect to the backend OAuth initialization endpoint
-    window.location.href = 'http://localhost:3000/api/auth/github';
+    const backendUrl = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3000';
+    window.location.href = `${backendUrl}/api/auth/github`;
   };
 
   const logout = async () => {

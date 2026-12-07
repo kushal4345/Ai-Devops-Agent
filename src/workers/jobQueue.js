@@ -10,6 +10,10 @@ const redisConnection = process.env.REDIS_URL
       maxRetriesPerRequest: null, // Required by BullMQ
     });
 
+redisConnection.on('error', (err) => {
+  console.error('[JobQueue Redis] Error:', err.message);
+});
+
 // The Job Queue — this is where "Start Analysis" jobs will be stored
 const jobQueue = new Queue('JobQueue', {
   connection: redisConnection,

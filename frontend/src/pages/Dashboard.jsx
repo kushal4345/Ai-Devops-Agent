@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Activity, Search, BookOpen, Lock, ArrowRight, ArrowLeft, LogOut, Loader, Package } from 'lucide-react';
+import { Activity, Search, BookOpen, Lock, ArrowRight, ArrowLeft, LogOut, Loader, Package, GitBranch, History } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { getRepositories } from '../api/github';
-import { createJob } from '../api/jobs';
+import { getRepositories, getBranches } from '../api/github';
+import { createJob, getUserJobs } from '../api/jobs';
 import './Dashboard.css';
 
 const LANG_COLORS = {
@@ -58,6 +58,11 @@ export default function Dashboard() {
   const [loadingMore, setLoadingMore]   = useState(false);
   const [error, setError]               = useState(null);
   const [startingJobId, setStartingJobId] = useState(null);
+  const [activeTab, setActiveTab]       = useState('repos'); // 'repos' | 'jobs'
+  const [branchesByRepo, setBranchesByRepo] = useState({});
+  const [selectedBranches, setSelectedBranches] = useState({});
+  const [jobs, setJobs]                 = useState([]);
+  const [loadingJobs, setLoadingJobs]   = useState(false);
 
   // Ref for the scrollable container — the IntersectionObserver watches inside this
   const scrollContainerRef = useRef(null);
@@ -122,11 +127,39 @@ export default function Dashboard() {
     if (node) observer.current.observe(node);
   }, [loading, loadingMore, hasMore]);
 
+  const handleLoadBranches = async (repo) => {
+    if (branchesByRepo[repo.id]) return;
+    try {
+      const owner = repo.owner || repo.fullName.split('/')[0];
+      const data = await getBranches(owner, repo.name);
+      setBranchesByRepo((prev) => ({ ...prev, [repo.id]: data }));
+    } catch (err) {
+      console.error('Failed to fetch branches:', err);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'jobs') return;
+    const fetchJobs = async () => {
+      setLoadingJobs(true);
+      try {
+        const data = await getUserJobs();
+        setJobs(data);
+      } catch (err) {
+        console.error('Failed to fetch user jobs:', err);
+      } finally {
+        setLoadingJobs(false);
+      }
+    };
+    fetchJobs();
+  }, [activeTab]);
+
   const handleImport = async (repo) => {
     try {
       setStartingJobId(repo.id);
-      const data = await createJob(repo, repo.defaultBranch || 'main');
-      alert(`✅ Job created! ID: ${data.jobId}`);
+      const branch = selectedBranches[repo.id] || repo.defaultBranch || 'main';
+      const data = await createJob(repo, branch);
+      navigate(`/jobs/${data.jobId}`);
     } catch (err) {
       console.error('Failed to start job:', err);
       alert('Failed to start analysis. Please try again.');
@@ -160,14 +193,78 @@ export default function Dashboard() {
       {/* Main Content */}
       <main className="dash-main">
         <div className="dash-page-header">
-          <h1 className="dash-page-title">Select a Repository</h1>
+          <h1 className="dash-page-title">
+            {activeTab === 'repos' ? 'Select a Repository' : 'Recent Analysis Jobs'}
+          </h1>
           <p className="dash-page-subtitle">
-            Choose a GitHub repository to analyze. The AI agent will diagnose failures and generate fixes.
+            {activeTab === 'repos'
+              ? 'Choose a GitHub repository and branch to analyze. The AI agent will diagnose failures and generate fixes.'
+              : 'Track your past and currently running AI DevOps analysis jobs.'}
           </p>
         </div>
 
-        {/* Search Bar */}
-        <div className="repo-search-wrapper">
+        <div className="dash-tabs">
+          <button
+            className={`dash-tab-btn ${activeTab === 'repos' ? 'active' : ''}`}
+            onClick={() => setActiveTab('repos')}
+          >
+            <BookOpen size={15} /> Repositories
+          </button>
+          <button
+            className={`dash-tab-btn ${activeTab === 'jobs' ? 'active' : ''}`}
+            onClick={() => setActiveTab('jobs')}
+          >
+            <History size={15} /> Recent Jobs
+          </button>
+        </div>
+
+        {activeTab === 'jobs' ? (
+          <div className="repo-list-outer">
+            <div className="repo-list">
+              {loadingJobs ? (
+                <RepoSkeleton />
+              ) : jobs.length === 0 ? (
+                <div className="repo-empty">
+                  <History size={40} className="repo-empty-icon" />
+                  <p>No analysis jobs yet. Select a repository to get started.</p>
+                </div>
+              ) : (
+                jobs.map((job) => (
+                  <div key={job.id} className="repo-item">
+                    <div className="repo-item-left">
+                      <div className="repo-item-icon-wrap">
+                        <GitBranch size={16} />
+                      </div>
+                      <div className="repo-item-info">
+                        <div className="repo-item-name">
+                          <span>{job.repository?.fullName || 'Repository'}</span>
+                        </div>
+                        <div className="repo-item-desc">
+                          Branch: {job.branch} &bull; Created {formatUpdated(job.createdAt)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="repo-item-right">
+                      <span className={`job-status-pill ${job.status.toLowerCase()}`}>
+                        {job.status}
+                      </span>
+                      <button
+                        className="repo-import-btn"
+                        onClick={() => navigate(`/jobs/${job.id}`)}
+                      >
+                        View <ArrowRight size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Search Bar */}
+            <div className="repo-search-wrapper">
           <Search className="repo-search-icon" size={16} />
           <input
             type="text"
@@ -230,6 +327,28 @@ export default function Dashboard() {
                           </span>
                         </div>
 
+                        <div className="branch-select-wrap">
+                          <GitBranch size={13} />
+                          <select
+                            className="branch-select"
+                            value={selectedBranches[repo.id] || repo.defaultBranch || 'main'}
+                            onFocus={() => handleLoadBranches(repo)}
+                            onChange={(e) =>
+                              setSelectedBranches((prev) => ({
+                                ...prev,
+                                [repo.id]: e.target.value,
+                              }))
+                            }
+                            aria-label={`Select branch for ${repo.fullName}`}
+                          >
+                            {(branchesByRepo[repo.id] || [{ name: repo.defaultBranch || 'main' }]).map((b) => (
+                              <option key={b.name} value={b.name}>
+                                {b.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
                         <button
                           className="repo-import-btn"
                           onClick={() => handleImport(repo)}
@@ -266,6 +385,8 @@ export default function Dashboard() {
             )}
           </div>
         </div>
+          </>
+        )}
       </main>
     </div>
   );
