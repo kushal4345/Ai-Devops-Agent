@@ -33,7 +33,7 @@ export default function Navbar() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 20 }}>
           <Link to="/" className="hp-nav-brand">
             <Activity size={20} className="hp-nav-brand-icon" />
-            DevPilot
+            <span>AutoOps <span className="hp-brand-ai">AI</span></span>
           </Link>
           <div className="hp-nav-status">
             <span className="hp-status-dot" />

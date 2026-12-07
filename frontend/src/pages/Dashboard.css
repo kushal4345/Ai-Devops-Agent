@@ -603,3 +603,42 @@
   color: #ef4444;
   border-color: rgba(239, 68, 68, 0.3);
 }
+
+/* AutoOps AI Brand & Card Polish */
+.dash-brand-icon-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgba(0, 212, 255, 0.18), rgba(124, 58, 237, 0.22));
+  border: 1px solid rgba(0, 212, 255, 0.3);
+}
+
+.brand-accent {
+  background: linear-gradient(135deg, #00d4ff 0%, #a78bfa 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  font-weight: 800;
+}
+
+.repo-item {
+  transition: transform 0.18s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.repo-item:hover {
+  border-color: rgba(0, 212, 255, 0.28);
+  box-shadow: 0 6px 24px rgba(0, 212, 255, 0.06);
+}
+
+.repo-import-btn {
+  background: linear-gradient(135deg, #00c6ff 0%, #0072ff 100%);
+  border: none;
+  box-shadow: 0 2px 12px rgba(0, 114, 255, 0.25);
+}
+
+.repo-import-btn:hover:not(:disabled) {
+  box-shadow: 0 4px 18px rgba(0, 198, 255, 0.35);
+  transform: translateY(-1px);
+}

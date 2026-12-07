@@ -178,8 +178,10 @@ export default function Dashboard() {
         </button>
 
         <div className="dash-nav-brand">
-          <Activity className="dash-nav-logo" size={20} />
-          <span>Antigravity</span>
+          <div className="dash-brand-icon-box">
+            <Activity className="dash-nav-logo" size={18} />
+          </div>
+          <span>AutoOps <span className="brand-accent">AI</span></span>
         </div>
 
         <div className="dash-nav-right">
@@ -199,7 +201,7 @@ export default function Dashboard() {
           <p className="dash-page-subtitle">
             {activeTab === 'repos'
               ? 'Choose a GitHub repository and branch to analyze. The AI agent will diagnose failures and generate fixes.'
-              : 'Track your past and currently running AI DevOps analysis jobs.'}
+              : 'Track your past and currently running AutoOps AI analysis jobs.'}
           </p>
         </div>
 

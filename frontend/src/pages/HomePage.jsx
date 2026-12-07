@@ -32,7 +32,7 @@ const resolutionData = [
 ];
 
 const TERMINAL_LINES = [
-  { text: '$ devpilot analyze github.com/user/payment-service', type: 'cmd', delay: 0 },
+  { text: '$ autoops analyze github.com/user/payment-service', type: 'cmd', delay: 0 },
   { text: '✓ Repository cloned successfully', type: 'ok', delay: 600 },
   { text: '✓ 184 files analyzed', type: 'ok', delay: 1000 },
   { text: '✓ 327 tests discovered', type: 'ok', delay: 1400 },
@@ -141,7 +141,7 @@ function TerminalDemo() {
         <span className="hp-terminal-dot red" />
         <span className="hp-terminal-dot amber" />
         <span className="hp-terminal-dot green" />
-        <span className="hp-terminal-title">devpilot — autonomous agent</span>
+        <span className="hp-terminal-title">autoops-ai — autonomous agent</span>
       </div>
       <div className="hp-terminal-body">
         {visible.map((line, i) => (
@@ -245,7 +245,7 @@ function DashboardPreview() {
         <span className="hp-preview-dot r" />
         <span className="hp-preview-dot a" />
         <span className="hp-preview-dot g" />
-        <span className="hp-preview-url">devpilot.app/dashboard/payment-service</span>
+        <span className="hp-preview-url">autoops.ai/dashboard/payment-service</span>
       </div>
       <div className="hp-preview-body">
         {/* Sidebar */}
@@ -442,7 +442,7 @@ function Footer() {
           <div>
             <div className="hp-footer-brand-name">
               <Activity size={18} />
-              DevPilot
+              AutoOps AI
             </div>
             <p className="hp-footer-tagline">An autonomous DevOps agent that diagnoses failures, generates fixes, and ships production-ready pull requests.</p>
           </div>
@@ -475,7 +475,7 @@ function Footer() {
           </div>
         </div>
         <div className="hp-footer-bottom">
-          <span>© 2026 DevPilot. Built for developers.</span>
+          <span>© 2026 AutoOps AI. Built for developers.</span>
           <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}>v0.1.0-alpha</span>
         </div>
       </div>
@@ -543,7 +543,7 @@ export function HowItWorksPage() {
             </div>
             <div className="hp-arch-connector" />
             <div className="hp-arch-row">
-              <div className="hp-arch-node primary">DevPilot API</div>
+              <div className="hp-arch-node primary">AutoOps AI Engine</div>
             </div>
             <div className="hp-arch-connector" />
             <div className="hp-arch-row">

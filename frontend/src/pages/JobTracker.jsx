@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getJobStatus } from '../api/jobs';
 import {
+  Activity,
   ArrowLeft,
   Terminal,
   CheckCircle,
@@ -75,6 +76,10 @@ export default function JobTracker() {
         <button className="back-btn" onClick={() => navigate('/dashboard')}>
           <ArrowLeft size={18} /> Dashboard
         </button>
+        <div className="tracker-brand">
+          <Activity size={16} className="tracker-brand-icon" />
+          <span>AutoOps <span className="brand-accent">AI</span></span>
+        </div>
         <div className="repo-info">
           <GitBranch size={16} />
           <span>
@@ -85,9 +90,14 @@ export default function JobTracker() {
 
       <main className="tracker-main">
         <div className="tracker-header">
-          <h1>Analysis Pipeline</h1>
+          <div className="tracker-header-top">
+            <h1>Analysis Pipeline</h1>
+            <span className={`tracker-status-pill ${job.status.toLowerCase()}`}>
+              {job.status}
+            </span>
+          </div>
           <p>
-            Job ID: {jobId} &bull; Status: <strong>{job.status}</strong> &bull; Attempts: {job.attemptCount || attempts.length || 0}
+            Job ID: <code>{jobId}</code> &bull; Attempts: <strong>{job.attemptCount || attempts.length || 0}</strong>
           </p>
         </div>
 
@@ -135,7 +145,12 @@ export default function JobTracker() {
         {/* Live Terminal Log View */}
         <div className="terminal-container">
           <div className="terminal-header">
-            <Terminal size={14} /> Agent Execution Logs
+            <div className="terminal-dots">
+              <span className="dot-red" />
+              <span className="dot-yellow" />
+              <span className="dot-green" />
+            </div>
+            <Terminal size={14} /> <span>AutoOps AI — Live Execution Logs</span>
           </div>
           <div className="terminal-body" ref={terminalRef}>
             {logs.length > 0 ? (
