@@ -9,6 +9,11 @@ jest.mock('../src/middlewares/rateLimiter', () => ({
   userApiLimiter: (req, res, next) => next(),
 }));
 
+jest.mock('../src/workers/emailQueue', () => ({
+  emailQueue: { add: jest.fn().mockResolvedValue({ id: 'email-1' }) },
+  redisConnection: { on: jest.fn(), disconnect: jest.fn() },
+}));
+
 jest.mock('../src/workers/jobQueue', () => ({
   jobQueue: { add: jest.fn().mockResolvedValue({ id: 'bull-1' }) },
   redisConnection: {

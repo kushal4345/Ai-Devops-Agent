@@ -40,7 +40,7 @@ const detectProjectCommands = async (sandbox) => {
     } catch { }
 
     if (info.hasTest) {
-      return { language: 'Node.js', installCmd: 'npm install', testCmd: 'npm test', hasTests: true };
+      return { language: 'Node.js', installCmd: 'npm install', testCmd: 'CI=true npm test', hasTests: true };
     }
     if (info.hasBuild) {
       return { language: 'Node.js', installCmd: 'npm install', testCmd: 'npm run build', hasTests: false };
