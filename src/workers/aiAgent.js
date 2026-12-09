@@ -305,6 +305,7 @@ const runAgent = async (sandbox, options = {}) => {
   };
 
   const finalState = await app.invoke(initialState, {
+    recursionLimit: 80,
     configurable: { sandbox, modifiedFiles },
   });
 
