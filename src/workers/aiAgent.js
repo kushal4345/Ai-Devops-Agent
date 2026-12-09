@@ -11,9 +11,9 @@ const REPO_DIR = "/home/user/repo";
 /**
  * Run a command in E2B sandbox without throwing on non-zero exit codes.
  */
-const runSandboxCommand = async (sandbox, command) => {
+const runSandboxCommand = async (sandbox, command, timeoutMs = 300000) => {
   try {
-    const res = await sandbox.commands.run(command);
+    const res = await sandbox.commands.run(command, { timeoutMs });
     return {
       exitCode: res.exitCode ?? 0,
       stdout: res.stdout || "",
@@ -161,7 +161,7 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
     await log(`Developer agent analyzing failures (Attempt ${state.attempts + 1}/${MAX_ATTEMPTS})...`, "info");
 
     const model = new ChatGroq({
-      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+      model: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
       temperature: 0.2,
     }).bindTools(tools);
 
