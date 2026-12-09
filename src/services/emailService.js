@@ -1,5 +1,5 @@
 const { Resend } = require('resend');
-const resend = new Resend(process.env.RESEND_API_KEY);
+const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
 /**
  * Sends a welcome email using Resend
@@ -94,6 +94,9 @@ const sendWelcomeEmail = async (email, username) => {
   `;
 
   try {
+    if (!resend) {
+      return { success: false, error: 'RESEND_API_KEY is not configured' };
+    }
     console.log("📧 Sending welcome email...")
     const { data, error } = await resend.emails.send({
 

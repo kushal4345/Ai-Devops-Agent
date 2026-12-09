@@ -2,6 +2,7 @@ const request = require('supertest');
 const jwt = require('jsonwebtoken');
 
 process.env.JWT_ACCESS_SECRET = 'test-access-secret';
+process.env.RESEND_API_KEY = process.env.RESEND_API_KEY || 're_test_key';
 
 jest.mock('../src/middlewares/rateLimiter', () => ({
   authLimiter: (req, res, next) => next(),

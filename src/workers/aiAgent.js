@@ -105,7 +105,8 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
     func: async ({ path }, config) => {
       const sandbox = config.configurable.sandbox;
       const result = await runSandboxCommand(sandbox, `ls -la "${path}"`);
-      return result.stdout || result.stderr || "(empty directory)";
+      const out = result.stdout || result.stderr || "(empty directory)";
+      return out.slice(0, 3000);
     },
   });
 
@@ -116,7 +117,8 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
     func: async ({ path }, config) => {
       const sandbox = config.configurable.sandbox;
       const result = await runSandboxCommand(sandbox, `cat "${path}"`);
-      return result.stdout || result.stderr || "(empty file)";
+      const out = result.stdout || result.stderr || "(empty file)";
+      return out.slice(0, 6000);
     },
   });
 
@@ -159,7 +161,7 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
     await log(`Developer agent analyzing failures (Attempt ${state.attempts + 1}/${MAX_ATTEMPTS})...`, "info");
 
     const model = new ChatGroq({
-      model: process.env.GROQ_MODEL || "qwen/qwen3.8-27b",
+      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
       temperature: 0.2,
     }).bindTools(tools);
 
@@ -168,10 +170,29 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, onLog, onAttempt }) 
 Read the test logs carefully.
 Use your tools (list_directory, read_file, write_file, run_command) to explore the codebase, read files, and write minimal, accurate fixes.
 When you believe the issue is fixed, stop calling tools so the test suite can run and verify.
-Current Test Logs:\n${state.testLogs.slice(-3000)}`
+Current Test Logs:\n${state.testLogs.slice(-2000)}`
     );
 
-    const response = await model.invoke([systemPrompt, ...state.messages]);
+    const recentMessages = state.messages.length > 10 ? state.messages.slice(-10) : state.messages;
+
+    let response;
+    for (let retry = 0; retry < 3; retry++) {
+      try {
+        response = await model.invoke([systemPrompt, ...recentMessages]);
+        break;
+      } catch (err) {
+        const msg = err?.message || "";
+        if ((err?.status === 429 || msg.includes("429") || msg.includes("rate_limit_exceeded")) && retry < 2) {
+          const match = msg.match(/try again in ([\d.]+)s/i);
+          const waitMs = Math.min(Math.ceil((match ? parseFloat(match[1]) : 15) * 1000) + 1000, 30000);
+          await log(`Groq rate limit hit — waiting ${Math.round(waitMs / 1000)}s before retrying...`, "warning");
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+
     return { messages: [response] };
   };
 
@@ -197,9 +218,9 @@ Current Test Logs:\n${state.testLogs.slice(-3000)}`
     if (onAttempt) {
       const modified = config?.configurable?.modifiedFiles
         ? Array.from(config.configurable.modifiedFiles.entries()).map(([filePath, description]) => ({
-            filePath,
-            description,
-          }))
+          filePath,
+          description,
+        }))
         : [];
       await onAttempt({
         attemptNumber,
