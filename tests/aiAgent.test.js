@@ -10,6 +10,8 @@ const {
   createGroqModelPool,
   toGeminiTools,
   toGeminiPayloadMessages,
+  extractIssueSignals,
+  preLocalizeIssueFiles,
   getUnifiedModelSpecs,
   DEFAULT_GROQ_MODELS,
   DEFAULT_GEMINI_MODELS,
@@ -583,5 +585,126 @@ describe('runAgent end-to-end ToolNode execution', () => {
     expect(res.isFixed).toBe(true);
     expect(res.modifiedFiles).toEqual([{ filePath: 'src/a.js', description: 'real fix' }]);
     expect(files['/home/user/repo/src/a.js']).toBe('const a = 2;\n');
+  });
+
+  test('extractIssueSignals and preLocalizeIssueFiles rank top candidate files before Turn 1', async () => {
+    const signals = extractIssueSignals(
+      '[feature]: Read relations and dependencies of many work items',
+      'On list endpoints, `expand=relations` and `expand=dependencies` return 400 "Unknown expand" in apps/api/serializers/issue.py.'
+    );
+    expect(signals).toContain('issue.py');
+    expect(signals).toContain('Unknown expand');
+    expect(signals).toContain('relations');
+    expect(signals).toContain('dependencies');
+
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes("-F 'Unknown expand'")) {
+            return { exitCode: 0, stdout: 'apps/api/serializers/base.py:92:raise ValidationError("Unknown expand")', stderr: '' };
+          }
+          if (cmd.includes("-F 'relations'")) {
+            return { exitCode: 0, stdout: 'apps/api/serializers/base.py:40:relations = []\napps/api/views/issue.py:2510:def relations():', stderr: '' };
+          }
+          if (cmd.includes("-iname '*relations*'")) {
+            return { exitCode: 0, stdout: 'apps/api/views/relations.py', stderr: '' };
+          }
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      },
+    };
+
+    const summary = await preLocalizeIssueFiles(mockSandbox, {
+      title: 'Read relations',
+      body: 'Returns "Unknown expand" for `relations`',
+    });
+    expect(summary).toContain('1. apps/api/serializers/base.py');
+    expect(summary).toContain('L92:');
+  });
+
+  test('supports file_outline, get_git_diff, and returns instant post-edit syntax diagnostics', async () => {
+    const files = { '/home/user/repo/src/calc.js': 'function add(a, b) {\n  return a - b;\n}\n' };
+    let syntaxBroken = false;
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes('grep -nE')) {
+            return { exitCode: 0, stdout: '1:function add(a, b) {', stderr: '' };
+          }
+          if (cmd.includes('wc -l')) return { exitCode: 0, stdout: '3', stderr: '' };
+          if (cmd.includes('cat ')) return { exitCode: 0, stdout: files['/home/user/repo/src/calc.js'], stderr: '' };
+          if (cmd.includes('node --check')) {
+            return syntaxBroken
+              ? { exitCode: 1, stdout: '', stderr: 'SyntaxError: Unexpected token' }
+              : { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('git diff --stat')) return { exitCode: 0, stdout: 'src/calc.js | 2 +-\n---\n+  return a + b;', stderr: '' };
+          if (cmd.includes('git status --porcelain')) return { exitCode: 0, stdout: ' M src/calc.js', stderr: '' };
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      },
+      files: {
+        write: async (p, content) => {
+          files[p] = content;
+          syntaxBroken = content.includes('return a + ;');
+        },
+      },
+    };
+
+    let turn = 0;
+    let diagMsg = '';
+    let outlineMsg = '';
+    let diffMsg = '';
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-3.6-flash', provider: 'gemini', model: 'gemini-3.6-flash', maxInputTokens: 28000 }],
+      primaryBudget: 28000,
+      invoke: async ({ messages }) => {
+        turn++;
+        if (turn === 1) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'o1', name: 'file_outline', args: { path: 'src/calc.js' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 2) {
+          outlineMsg = String(messages[messages.length - 1].content);
+          // Introduce an intentional syntax error first to verify instant diagnostics!
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'src/calc.js', oldText: 'return a - b;', newText: 'return a + ;' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 3) {
+          diagMsg = String(messages[messages.length - 1].content);
+          // Fix syntax error immediately
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e2', name: 'edit_file', args: { path: 'src/calc.js', oldText: 'return a + ;', newText: 'return a + b;' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 4) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'd1', name: 'get_git_diff', args: {}, type: 'tool_call' }],
+          });
+        }
+        diffMsg = String(messages[messages.length - 1].content);
+        return new AIMessage('Fixed addition bug and verified diff.');
+      },
+    };
+
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'node --check src/calc.js',
+      initialLogs: 'add(1,2) returned -1',
+      modelPool: mockPool,
+      issueContext: { upstreamFullName: 'org/calc', issueNumber: 5, issueTitle: 'add subtracts', issueBody: 'Fix add in src/calc.js' },
+    });
+
+    expect(res.isFixed).toBe(true);
+    expect(outlineMsg).toContain('1:function add(a, b) {');
+    expect(diagMsg).toContain('instant syntax check FAILED');
+    expect(diagMsg).toContain('SyntaxError');
+    expect(diffMsg).toContain('+  return a + b;');
+    expect(files['/home/user/repo/src/calc.js']).toContain('return a + b;');
   });
 });

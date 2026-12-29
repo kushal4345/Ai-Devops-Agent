@@ -919,10 +919,182 @@ const buildRepoMap = async (sandbox) => {
   }
 };
 
+const ISSUE_STOPWORDS = new Set([
+  "this", "that", "with", "from", "have", "been", "were", "will", "would", "could", "should",
+  "into", "when", "where", "what", "which", "there", "their", "them", "they", "then", "than",
+  "only", "more", "some", "also", "just", "like", "does", "dont", "cant", "issue", "issues",
+  "bug", "feature", "existing", "current", "behavior", "expected", "steps", "reproduce",
+  "please", "summary", "description", "about", "after", "before", "trying", "unable", "working",
+  "work", "item", "items", "make", "need", "needs", "want", "request", "requests", "same",
+  "other", "another", "each", "many", "most", "using", "used", "while", "during", "self", "hosted",
+]);
+
+/**
+ * Extract high-signal code identifiers, quoted error messages, file paths, route segments,
+ * and domain keywords from an issue or failure log for zero-LLM pre-localization.
+ */
+const extractIssueSignals = (title = "", body = "", logs = "") => {
+  const combined = `${title}\n${body}\n${logs.slice(-800)}`;
+  const signals = [];
+  const seen = new Set();
+  const add = (term) => {
+    const clean = String(term || "").trim().replace(/^['"`(\[]+|['"`)\],.:;?!]+$/g, "");
+    if (!clean || clean.length < 3 || clean.length > 48) return;
+    const lower = clean.toLowerCase();
+    if (seen.has(lower) || ISSUE_STOPWORDS.has(lower)) return;
+    if (/^\d+$/.test(clean) || /^https?:\/\//i.test(clean)) return;
+    seen.add(lower);
+    signals.push(clean);
+  };
+
+  // 1. Explicit file paths (e.g. apps/api/views/issue.py, src/auth.ts)
+  for (const m of combined.matchAll(/\b([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_./-]+\.[a-zA-Z]{1,5})\b/g)) {
+    const base = m[1].split("/").pop();
+    add(base);
+  }
+
+  // 2. Quoted error strings (e.g. "Unknown expand")
+  for (const m of combined.matchAll(/["']([A-Za-z][A-Za-z0-9 _-]{4,36})["']/g)) {
+    const phrase = m[1].trim();
+    if (phrase.split(/\s+/).length <= 4) add(phrase);
+  }
+
+  // 3. Backticked code tokens (`expand=relations`, `project_id`, `GET .../work-items/{id}/relations/`)
+  for (const m of combined.matchAll(/`([^`\n]{2,64})`/g)) {
+    const inner = m[1];
+    for (const part of inner.split(/[^A-Za-z0-9_-]+/)) {
+      if (part.length >= 4 && !/^(GET|POST|PUT|PATCH|DELETE|HTTP)$/i.test(part)) {
+        add(part);
+      }
+    }
+  }
+
+  // 4. CamelCase or snake_case identifiers
+  for (const m of combined.matchAll(/\b([a-z]+[A-Z][A-Za-z0-9]+|[a-z0-9]+_[a-z0-9_]+)\b/g)) {
+    add(m[1]);
+  }
+
+  // 5. High-value domain words from title (prioritized) then body
+  for (const src of [title, body.slice(0, 800)]) {
+    for (const word of src.split(/[^A-Za-z0-9_-]+/)) {
+      if (word.length >= 5) add(word);
+    }
+  }
+
+  return signals.slice(0, 7);
+};
+
+/**
+ * Zero-LLM Pre-Localization Engine (inspired by Cursor / Antigravity):
+ * Scores files across the repo by matching issue signals (filename + content hits)
+ * in <1.5s and returns a ranked shortlist with line numbers on Turn 1.
+ */
+const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = "", log } = {}) => {
+  const signals = extractIssueSignals(title, body, logs);
+  if (signals.length === 0) return "";
+
+  const t0 = Date.now();
+  const scores = new Map(); // relPath -> { score, hits: Set, sampleLine: string }
+  const excludes = `--exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=__pycache__ --exclude-dir=.turbo --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' --exclude='*.min.js' --exclude='*.map' --exclude='*.svg' --exclude='*.snap' --exclude='*.md'`;
+
+  const topSignals = signals.slice(0, 6);
+  await Promise.all(
+    topSignals.map(async (sig) => {
+      const safe = sig.replace(/'/g, "'\\''").replace(/[*?[\]]/g, "");
+      if (!safe) return;
+
+      // Content search (first 20 files with 1 matching line each)
+      const grepCmd = `grep -rn -I -m 1 ${excludes} -F '${safe}' "${REPO_DIR}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 20`;
+      const grepRes = await runSandboxCommand(sandbox, grepCmd, 15000);
+      for (const line of (grepRes.stdout || "").split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const idx1 = trimmed.indexOf(":");
+        if (idx1 <= 0) continue;
+        const relPath = trimmed.slice(0, idx1);
+        const rest = trimmed.slice(idx1 + 1);
+        const idx2 = rest.indexOf(":");
+        const lineNum = idx2 > 0 ? rest.slice(0, idx2) : "";
+        const snippet = idx2 > 0 ? rest.slice(idx2 + 1).trim().slice(0, 90) : "";
+
+        const cur = scores.get(relPath) || { score: 0, hits: new Set(), samples: [] };
+        if (!cur.hits.has(sig)) {
+          cur.hits.add(sig);
+          cur.score += sig.includes(" ") ? 3 : 2;
+          if (lineNum && cur.samples.length < 2) {
+            cur.samples.push(`L${lineNum}: ${snippet}`);
+          }
+        }
+        scores.set(relPath, cur);
+      }
+
+      // Filename match bonus (only for single-word tokens)
+      if (!safe.includes(" ") && safe.length >= 4) {
+        const findCmd = `find "${REPO_DIR}" -maxdepth 6 -type f -iname '*${safe}*' -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.md' 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 12`;
+        const findRes = await runSandboxCommand(sandbox, findCmd, 10000);
+        for (const f of (findRes.stdout || "").split("\n")) {
+          const relPath = f.trim();
+          if (!relPath) continue;
+          const cur = scores.get(relPath) || { score: 0, hits: new Set(), samples: [] };
+          cur.hits.add(`file:${sig}`);
+          cur.score += 2;
+          scores.set(relPath, cur);
+        }
+      }
+    })
+  );
+
+  const ranked = Array.from(scores.entries())
+    .sort((a, b) => b[1].score - a[1].score)
+    .slice(0, 8);
+
+  if (ranked.length === 0) return "";
+
+  if (log) {
+    await log(
+      `Pre-localized ${ranked.length} candidate files in ${Date.now() - t0}ms (signals: ${topSignals.join(", ")})`,
+      "info"
+    );
+  }
+
+  return ranked
+    .map(([file, info], i) => {
+      const hitsLabel = Array.from(info.hits).slice(0, 4).join(", ");
+      const sampleStr = info.samples.length > 0 ? `\n   ${info.samples.join(" | ")}` : "";
+      return `${i + 1}. ${file} [${hitsLabel}]${sampleStr}`;
+    })
+    .join("\n")
+    .slice(0, 1800);
+};
+
+/**
+ * Instant IDE-style post-edit syntax diagnostic (Python, JS, JSON).
+ */
+const runQuickDiagnostics = async (sandbox, targetPath) => {
+  if (/\.py$/i.test(targetPath)) {
+    const res = await runSandboxCommand(sandbox, `python3 -m py_compile "${targetPath}" 2>&1`, 15000);
+    return res.exitCode === 0 ? { ok: true } : { ok: false, error: (res.stdout || res.stderr || "Python syntax error").trim().slice(0, 400) };
+  }
+  if (/\.(js|mjs|cjs)$/i.test(targetPath)) {
+    const res = await runSandboxCommand(sandbox, `node --check "${targetPath}" 2>&1`, 15000);
+    return res.exitCode === 0 ? { ok: true } : { ok: false, error: (res.stdout || res.stderr || "JS syntax error").trim().slice(0, 400) };
+  }
+  if (/\.json$/i.test(targetPath)) {
+    const res = await runSandboxCommand(
+      sandbox,
+      `node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" "${targetPath}" 2>&1`,
+      15000
+    );
+    return res.exitCode === 0 ? { ok: true } : { ok: false, error: (res.stdout || res.stderr || "Invalid JSON").trim().slice(0, 400) };
+  }
+  return { ok: true, skipped: true };
+};
+
 /**
  * Create surgical, token-efficient codebase inspection tools (shared by solver & auditor).
- * Includes filename search (`find_files`), per-file-capped grep (`search_code` with -m 3),
- * duplicate-search prevention, and a shared investigation ledger.
+ * Includes filename search (`find_files`), symbol outline (`file_outline`), per-file-capped
+ * grep (`search_code` with -m 3), diff self-review (`get_git_diff`), duplicate-search
+ * prevention, and a shared investigation ledger.
  */
 const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledger = null } = {}) => {
   const maxListLines = highContext ? 60 : 35;
@@ -935,6 +1107,42 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
   const maxCmdChars = highContext ? 2200 : 1000;
 
   const getSandbox = (config) => boundSandbox || config?.configurable?.sandbox;
+
+  const fileOutlineTool = new DynamicStructuredTool({
+    name: "file_outline",
+    description: "List all class, function, method, and type declarations with line numbers (ideal before reading large files).",
+    schema: z.object({
+      path: z.string(),
+    }),
+    func: async ({ path }, _runManager, config) => {
+      const sandbox = getSandbox(config);
+      const target = resolveRepoPath(path);
+      const rel = target.replace(`${REPO_DIR}/`, "");
+      if (log) await log(`Tool: file_outline("${rel}")`, "info");
+      const countRes = await runSandboxCommand(sandbox, `wc -l < "${target}" 2>/dev/null || echo 0`);
+      const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
+      const pattern = "^[[:space:]]*((export[[:space:]]+)?(default[[:space:]]+)?(async[[:space:]]+)?(class|def|function|interface|type|enum)[[:space:]]+|(export[[:space:]]+)?(const|let)[[:space:]]+[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*(async[[:space:]]*)?\\(|func[[:space:]]+)";
+      const cmd = `grep -nE '${pattern}' "${target}" 2>/dev/null | head -n 75`;
+      const result = await runSandboxCommand(sandbox, cmd);
+      const out = (result.stdout || "").trim();
+      if (!out) return `File: ${rel} (${totalLines || "?"} lines) — no top-level declarations found; use read_file.`;
+      return `Outline of ${rel} (${totalLines || "?"} lines):\n${out}`.slice(0, maxReadChars);
+    },
+  });
+
+  const getGitDiffTool = new DynamicStructuredTool({
+    name: "get_git_diff",
+    description: "Review your current git diff across modified files before finishing.",
+    schema: z.object({}),
+    func: async (_input, _runManager, config) => {
+      const sandbox = getSandbox(config);
+      if (log) await log(`Tool: get_git_diff()`, "info");
+      const result = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git diff --stat && echo "---" && git diff | head -n 120`);
+      const out = (result.stdout || "").trim();
+      if (!out || out === "---") return "No uncommitted changes in git diff yet.";
+      return out.slice(0, 2800);
+    },
+  });
 
   const findFilesTool = new DynamicStructuredTool({
     name: "find_files",
@@ -1050,7 +1258,7 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
     },
   });
 
-  return [findFilesTool, searchCodeTool, listDirTool, readFileTool, runCommandTool];
+  return [findFilesTool, searchCodeTool, fileOutlineTool, listDirTool, readFileTool, runCommandTool, getGitDiffTool];
 };
 
 // Define the State for our AI Agent
@@ -1147,8 +1355,13 @@ const buildAgentGraph = ({
       if (allModifiedFiles) {
         allModifiedFiles.set(relPath, reason || "AI code fix");
       }
+      const diag = await runQuickDiagnostics(sandbox, target);
+      if (!diag.ok) {
+        await log(`Patched ${relPath} — syntax error detected: ${diag.error.slice(0, 140)}`, "warning");
+        return `Patched ${relPath}, BUT instant syntax check FAILED:\n${diag.error}\nFix this syntax error immediately with edit_file!`;
+      }
       await log(`Patched file: ${relPath}${reason ? ` (${reason})` : ""}`, "info");
-      return `Successfully patched ${relPath}`;
+      return `Successfully patched ${relPath}${diag.skipped ? "" : " (syntax check: OK)"}`;
     },
   });
 
@@ -1177,15 +1390,22 @@ const buildAgentGraph = ({
       if (allModifiedFiles) {
         allModifiedFiles.set(relPath, reason || "AI code fix");
       }
+      const diag = await runQuickDiagnostics(sandbox, target);
+      if (!diag.ok) {
+        await log(`Wrote ${relPath} — syntax error detected: ${diag.error.slice(0, 140)}`, "warning");
+        return `Wrote ${relPath}, BUT instant syntax check FAILED:\n${diag.error}\nFix this syntax error immediately!`;
+      }
       await log(`Wrote file: ${relPath}${reason ? ` (${reason})` : ""}`, "info");
-      return `Successfully wrote to ${relPath}`;
+      return `Successfully wrote to ${relPath}${diag.skipped ? "" : " (syntax check: OK)"}`;
     },
   });
 
   const tools = [...readTools, editFileTool, writeFileTool];
   const readFileOnlyTool = readTools.find((t) => t.name === "read_file");
-  const implToolsWithRead = [readFileOnlyTool, editFileTool, writeFileTool].filter(Boolean);
-  const editOnlyTools = [editFileTool, writeFileTool];
+  const fileOutlineOnlyTool = readTools.find((t) => t.name === "file_outline");
+  const gitDiffOnlyTool = readTools.find((t) => t.name === "get_git_diff");
+  const implToolsWithRead = [fileOutlineOnlyTool, readFileOnlyTool, editFileTool, writeFileTool, gitDiffOnlyTool].filter(Boolean);
+  const editOnlyTools = [editFileTool, writeFileTool, gitDiffOnlyTool].filter(Boolean);
   const toolNode = new ToolNode(tools);
   let lastLoggedImplAttempt = -1;
 
@@ -1257,21 +1477,21 @@ const buildAgentGraph = ({
 Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on ${issueContext.upstreamFullName || "this repository"}:
 Title: ${issueContext.issueTitle || "User-supplied issue"}
 
-Workflow rules (follow strictly — max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
-1. Use find_files (by filename) and search_code (with specific symbols or filesOnly=true) to pinpoint the exact UI/store/API files quickly. NEVER repeat searches listed in the ledger.
-2. Once you find a relevant file, immediately call read_file (max ${readLimitLabel} lines) to inspect the actual implementation — do not keep searching blindly.
-3. Trace the full data flow (UI component -> state/store -> API/serializer) before editing, then apply a clean surgical fix with edit_file.
-4. When done, stop calling tools and respond with:
+High-velocity workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch 2-4 independent tool calls in a single turn!):
+1. LOCALIZE FAST: Start with the pre-localized candidate files in the prompt. For large files (>200 lines), call file_outline FIRST to get exact class/method line numbers, then batch read_file calls on only the target lines. NEVER repeat searches in the ledger.
+2. PLAN: Trace the exact root cause across all affected files (UI -> store -> API/serializer/tests) before editing.
+3. PATCH: Apply clean, real surgical changes with edit_file (no-op edits are rejected; syntax diagnostics run automatically on every edit).
+4. SELF-REVIEW: After editing, call get_git_diff to verify your diff is complete and clean, then stop calling tools and respond with:
    **What the Issue Was:** ...
    **Root Cause:** ...
    **How It Was Solved:** ...${ledgerNote}${budgetNote}`
         )
       : new SystemMessage(
           `You are an expert DevOps AI fixing failing checks in ${REPO_DIR}.
-Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
-1. Use find_files, search_code, and targeted line-range read_file to inspect only the failing code.
-2. Use edit_file for surgical fixes instead of rewriting whole files.
-3. When fixed, stop calling tools so verification runs.${ledgerNote}${budgetNote}`
+Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent tool calls in parallel!):
+1. Start from the pre-localized candidate files; use file_outline + targeted read_file to inspect only the failing code.
+2. Use edit_file for surgical fixes (syntax diagnostics run automatically after each edit).
+3. Call get_git_diff to verify your patch, then stop calling tools so verification runs.${ledgerNote}${budgetNote}`
         );
 
     const activeTools =
@@ -1438,16 +1658,27 @@ const runAgent = async (sandbox, options = {}) => {
     verifyFn,
   });
 
-  const repoMap = await buildRepoMap(sandbox);
+  const [repoMap, preLocalized] = await Promise.all([
+    buildRepoMap(sandbox),
+    preLocalizeIssueFiles(sandbox, {
+      title: issueContext?.issueTitle || "",
+      body: issueContext?.issueBody || "",
+      logs: initialLogs,
+      log: onLog ? (m, l) => onLog(m, l) : null,
+    }),
+  ]);
   const repoMapSection = repoMap ? `\n\nRepository layout (top directories):\n${repoMap}` : "";
+  const preLocalizedSection = preLocalized
+    ? `\n\nPre-localized candidate files (ranked by issue keyword hits — inspect these FIRST with file_outline / read_file):\n${preLocalized}`
+    : "";
 
   const issueBodyCap = hasGeminiKey() ? 2500 : 1000;
   const baselineCap = hasGeminiKey() ? 1000 : 450;
   const initialHumanMessage = issueContext
     ? new HumanMessage(
-        `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, issueBodyCap)}\nBaseline: ${initialLogs.slice(-baselineCap)}${repoMapSection}`
+        `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, issueBodyCap)}\nBaseline: ${initialLogs.slice(-baselineCap)}${preLocalizedSection}${repoMapSection}`
       )
-    : new HumanMessage(`Tests failed:\n${initialLogs.slice(hasGeminiKey() ? -2500 : -1100)}${repoMapSection}`);
+    : new HumanMessage(`Tests failed:\n${initialLogs.slice(hasGeminiKey() ? -2500 : -1100)}${preLocalizedSection}${repoMapSection}`);
 
   const initialState = {
     sandbox,
@@ -1627,6 +1858,8 @@ module.exports = {
   createGeminiClient,
   toGeminiTools,
   toGeminiPayloadMessages,
+  extractIssueSignals,
+  preLocalizeIssueFiles,
   getModelChain,
   getGeminiModelChain,
   getUnifiedModelSpecs,
