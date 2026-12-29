@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getJobStatus, createJob, rerunJob, publishUpstreamPR } from '../api/jobs';
+import { getJobStatus, createJob, rerunJob, approveJobPR, rejectJobPR, publishUpstreamPR } from '../api/jobs';
 import { createGitHubIssue } from '../api/github';
 import {
   Terminal,
@@ -22,6 +22,8 @@ import {
   Check,
   AlertTriangle,
   RotateCcw,
+  ShieldCheck,
+  Ban,
 } from 'lucide-react';
 import './JobTracker.css';
 
@@ -75,6 +77,13 @@ export default function JobTracker() {
   const [rerunError, setRerunError] = useState('');
   const [publishingUpstream, setPublishingUpstream] = useState(false);
   const [publishUpstreamError, setPublishUpstreamError] = useState('');
+  const [approvingPR, setApprovingPR] = useState(false);
+  const [rejectingPR, setRejectingPR] = useState(false);
+  const [prDecisionError, setPrDecisionError] = useState('');
+  const [prDraftTitle, setPrDraftTitle] = useState('');
+  const [prDraftBody, setPrDraftBody] = useState('');
+  const [prDraftInitializedForJob, setPrDraftInitializedForJob] = useState(null);
+  const [showFullDiff, setShowFullDiff] = useState(true);
   const terminalRef = useRef(null);
 
   // Reset local state cleanly when navigating to a new job (e.g. after clicking Re-run Pipeline)
@@ -86,6 +95,10 @@ export default function JobTracker() {
     setEditingIdx(null);
     setEditDrafts({});
     setRaiseTargetOverride(null);
+    setPrDecisionError('');
+    setPrDraftTitle('');
+    setPrDraftBody('');
+    setPrDraftInitializedForJob(null);
   }, [jobId]);
 
   const activeJobStatus = job && job.id === jobId ? job.status : null;
@@ -114,6 +127,15 @@ export default function JobTracker() {
       clearInterval(interval);
     };
   }, [jobId, activeJobStatus]);
+
+  // Initialize editable PR title/body once when a pending HITL approval draft loads
+  useEffect(() => {
+    if (job?.id === jobId && job?.prApprovalDraft && prDraftInitializedForJob !== jobId) {
+      setPrDraftTitle(job.prApprovalDraft.title || '');
+      setPrDraftBody(job.prApprovalDraft.body || '');
+      setPrDraftInitializedForJob(jobId);
+    }
+  }, [job?.id, job?.prApprovalDraft, jobId, prDraftInitializedForJob]);
 
   // Auto-scroll terminal to bottom
   useEffect(() => {
@@ -217,6 +239,58 @@ export default function JobTracker() {
       setRerunError(err?.response?.data?.error || 'Failed to re-run pipeline. Please try again.');
     } finally {
       setRerunning(false);
+    }
+  };
+
+  const handleApprovePR = async (allowWithoutActions = false) => {
+    if (!job || approvingPR || rejectingPR) return;
+    setPrDecisionError('');
+    setApprovingPR(true);
+    try {
+      const data = await approveJobPR(job.id, {
+        title: prDraftTitle,
+        body: prDraftBody,
+        allowWithoutActions,
+      });
+      setJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: data.status || 'CI_RUNNING',
+              prUrl: data.prUrl || prev.prUrl,
+              prNumber: data.prNumber || prev.prNumber,
+              prApprovalDraft: null,
+              awaitingApproval: false,
+            }
+          : prev
+      );
+    } catch (err) {
+      setPrDecisionError(err?.response?.data?.error || 'Failed to create Pull Request.');
+    } finally {
+      setApprovingPR(false);
+    }
+  };
+
+  const handleRejectPR = async () => {
+    if (!job || approvingPR || rejectingPR) return;
+    setPrDecisionError('');
+    setRejectingPR(true);
+    try {
+      await rejectJobPR(job.id);
+      setJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: 'CANCELLED',
+              prApprovalDraft: null,
+              awaitingApproval: false,
+            }
+          : prev
+      );
+    } catch (err) {
+      setPrDecisionError(err?.response?.data?.error || 'Failed to cancel PR creation.');
+    } finally {
+      setRejectingPR(false);
     }
   };
 
@@ -341,8 +415,8 @@ export default function JobTracker() {
                   </>
                 )}
               </button>
-              <span className={`tracker-status-pill ${job.status.toLowerCase()}`}>
-                {job.status}
+              <span className={`tracker-status-pill ${job.awaitingApproval ? 'awaiting' : job.status.toLowerCase()}`}>
+                {job.awaitingApproval ? 'AWAITING PR APPROVAL' : job.status}
               </span>
             </div>
           </div>
@@ -408,18 +482,150 @@ export default function JobTracker() {
                     <CheckCircle size={16} />
                   ) : stateClass === 'failed' ? (
                     <XCircle size={16} />
+                  ) : stateClass === 'active' && stage === 'VERIFYING' && job.awaitingApproval ? (
+                    <ShieldCheck size={16} />
                   ) : stateClass === 'active' ? (
                     <Loader2 size={16} className="spinner" />
                   ) : (
                     <div className="dot" />
                   )}
                 </div>
-                <div className="step-label">{label}</div>
+                <div className="step-label">
+                  {stage === 'VERIFYING' && job.awaitingApproval ? 'Approve PR' : label}
+                </div>
                 {index < activeStages.length - 1 && <div className="step-connector" />}
               </div>
             );
           })}
         </div>
+
+        {/* Human-in-the-Loop PR Permission Gate */}
+        {job.prApprovalDraft && (
+          <section className="hitl-approval-card">
+            <div className="hitl-approval-header">
+              <div>
+                <span className="tracker-eyebrow">
+                  <ShieldCheck size={12} /> HUMAN-IN-THE-LOOP APPROVAL REQUIRED
+                </span>
+                <h2>Bug Resolved — Approve Pull Request Creation?</h2>
+                <p className="hitl-approval-sub">
+                  Verified fix pushed to branch <code>{job.prApprovalDraft.head}</code> on{' '}
+                  <code>{job.prApprovalDraft.forkFullName}</code> (target base:{' '}
+                  <code>{job.prApprovalDraft.base}</code>, commit{' '}
+                  <code>{String(job.prApprovalDraft.commitSha || '').slice(0, 7)}</code>). No PR or
+                  issue comment has been created yet.
+                </p>
+              </div>
+            </div>
+
+            {job.prApprovalDraft.actionsWarning && (
+              <div className="hitl-warning-banner">
+                <AlertTriangle size={15} />
+                <span>{job.prApprovalDraft.actionsWarning}</span>
+              </div>
+            )}
+
+            {job.prApprovalDraft.diff && (
+              <div className="hitl-diff-wrap">
+                <div className="hitl-diff-toolbar">
+                  <span>
+                    Code Diff ({(job.prApprovalDraft.modifiedFiles || []).length} file(s) changed)
+                  </span>
+                  <button
+                    type="button"
+                    className="edit-toggle-btn"
+                    onClick={() => setShowFullDiff((prev) => !prev)}
+                  >
+                    {showFullDiff ? 'Hide diff' : 'Show diff'}
+                  </button>
+                </div>
+                {showFullDiff && (
+                  <pre className="hitl-diff-view">
+                    {job.prApprovalDraft.diff.split('\n').map((line, i) => {
+                      const cls =
+                        line.startsWith('+') && !line.startsWith('+++')
+                          ? 'diff-add'
+                          : line.startsWith('-') && !line.startsWith('---')
+                            ? 'diff-del'
+                            : line.startsWith('@@') || line.startsWith('diff --git')
+                              ? 'diff-hunk'
+                              : '';
+                      return (
+                        <span key={i} className={`diff-line ${cls}`}>
+                          {line}
+                          {'\n'}
+                        </span>
+                      );
+                    })}
+                  </pre>
+                )}
+              </div>
+            )}
+
+            <div className="hitl-pr-fields">
+              <label>
+                <span>Pull Request Title</span>
+                <input
+                  type="text"
+                  value={prDraftTitle}
+                  onChange={(e) => setPrDraftTitle(e.target.value)}
+                  placeholder="Pull Request title"
+                />
+              </label>
+              <label>
+                <span>Pull Request Description</span>
+                <textarea
+                  rows={5}
+                  value={prDraftBody}
+                  onChange={(e) => setPrDraftBody(e.target.value)}
+                  placeholder="Pull Request description"
+                />
+              </label>
+            </div>
+
+            {prDecisionError && (
+              <div className="rerun-error">
+                <AlertTriangle size={14} /> {prDecisionError}
+              </div>
+            )}
+
+            <div className="hitl-approval-actions">
+              <button
+                type="button"
+                className="outcome-link-btn primary"
+                disabled={approvingPR || rejectingPR}
+                onClick={() => handleApprovePR(false)}
+              >
+                {approvingPR ? (
+                  <>
+                    <Loader2 size={14} className="spinner" /> Creating Pull Request...
+                  </>
+                ) : (
+                  <>
+                    <GitPullRequest size={14} /> Approve &amp; Create PR
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="outcome-link-btn danger"
+                disabled={approvingPR || rejectingPR}
+                onClick={handleRejectPR}
+              >
+                {rejectingPR ? (
+                  <>
+                    <Loader2 size={14} className="spinner" /> Cancelling...
+                  </>
+                ) : (
+                  <>
+                    <Ban size={14} /> Reject (Do Not Create PR)
+                  </>
+                )}
+              </button>
+            </div>
+          </section>
+        )}
 
         {/* OSS Solve Outcome Card: Issue Context, Explanation, PR & Comment Links */}
         {(isOssSolve || job.prUrl || job.issueSummary) && !isOssFind && (

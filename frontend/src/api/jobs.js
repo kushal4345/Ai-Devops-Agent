@@ -49,6 +49,26 @@ export const rerunJob = async (jobId) => {
 };
 
 /**
+ * Human-in-the-Loop: Approve creating the PR after bug resolution (starts automated CI watch)
+ * @param {string} jobId
+ * @param {Object} options - Optional edited { title, body, allowWithoutActions }
+ */
+export const approveJobPR = async (jobId, options = {}) => {
+  const response = await apiClient.post(`/jobs/${jobId}/approve-pr`, options);
+  return response.data;
+};
+
+/**
+ * Human-in-the-Loop: Reject creating the PR and cancel the job cleanly
+ * @param {string} jobId
+ * @param {Object} options - Optional { reason }
+ */
+export const rejectJobPR = async (jobId, options = {}) => {
+  const response = await apiClient.post(`/jobs/${jobId}/reject-pr`, options);
+  return response.data;
+};
+
+/**
  * Confirm and publish upstream PR (+ optional upstream issue comment) after fork CI passes
  * @param {string} jobId
  * @param {Object} options

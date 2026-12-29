@@ -77,6 +77,19 @@ const loadCIState = async (jobId) => {
   }
 };
 
+const savePRApprovalDraft = async (jobId, draft) => {
+  await redisConnection.set(`job:${jobId}:pr_approval`, JSON.stringify(draft), 'EX', UPSTREAM_DRAFT_TTL_SECONDS);
+};
+
+const loadPRApprovalDraft = async (jobId) => {
+  try {
+    const raw = await redisConnection.get(`job:${jobId}:pr_approval`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
+
 const slugify = (text = '') =>
   String(text)
     .toLowerCase()
@@ -731,8 +744,18 @@ const jobWorker = new Worker(
         throw new Error(`Job ${jobId} not found in database.`);
       }
 
-      // Item 27: Crash recovery — if this job already created a branch & PR before a server restart,
-      // resume polling that exact PR instead of cloning/solving/creating a duplicate branch or PR!
+      // Item 27: Crash recovery — if this job already created a branch & PR (or is awaiting human PR approval),
+      // resume cleanly instead of cloning/solving/creating a duplicate branch or PR!
+      const existingApproval = await loadPRApprovalDraft(jobId);
+      if (existingApproval && existingApproval.head) {
+        await appendJobLog(
+          jobId,
+          `Resuming existing fix on branch "${existingApproval.head}" — still awaiting your permission before creating a Pull Request.`,
+          'info'
+        );
+        return;
+      }
+
       const existingCIState = await loadCIState(jobId);
       if (existingCIState && existingCIState.prNumber && existingCIState.fixBranch) {
         await appendJobLog(
@@ -1238,22 +1261,14 @@ const jobWorker = new Worker(
                   owner: forkOwner,
                   repo: forkRepoName,
                 });
-                if (actionsPerms.enabled === false) {
-                  await prisma.job.update({
-                    where: { id: jobId },
-                    data: {
-                      prBranch: safeFixBranch,
-                      issueSummary: issueSummary || null,
-                    },
-                  });
-                  await saveCIResult(jobId, {
-                    ciState: CI_STATES.NO_CI,
-                    ciPassed: false,
-                    reason: actionsPerms.instructions,
-                    finalSha: commitSha,
-                  });
-                  throw new Error(actionsPerms.instructions);
-                }
+
+                // Capture git diff & diffstat so the human reviewer can inspect every changed line before approving PR creation
+                const [diffStatRes, fullDiffRes] = await Promise.all([
+                  runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git show --stat --format="" HEAD`),
+                  runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git diff HEAD~1..HEAD`),
+                ]);
+                const diffStat = (diffStatRes.stdout || '').trim().slice(0, 6000);
+                const fullDiff = (fullDiffRes.stdout || '').trim().slice(0, 50000);
 
                 const fileList = modifiedFiles.map((f) => `- \`${f.filePath}\`: ${f.description}`).join('\n');
 
@@ -1291,26 +1306,6 @@ const jobWorker = new Worker(
                     ].join('\n\n')
                   : upstreamPrBody;
 
-                await appendJobLog(
-                  jobId,
-                  `Opening Pull Request on ${forkOwner}/${forkRepoName} (${safeFixBranch} -> ${safeBranch}) to trigger GitHub CI...`
-                );
-
-                const forkPr = await createPullRequest({
-                  token,
-                  owner: forkOwner,
-                  repo: forkRepoName,
-                  title: forkPrTitle,
-                  body: forkPrBody,
-                  head: safeFixBranch,
-                  base: safeBranch,
-                });
-
-                await prisma.aIFix.updateMany({
-                  where: { jobAttempt: { jobId }, commitSha: null },
-                  data: { commitSha },
-                });
-
                 const commentBodyTemplate = [
                   `Hi! I investigated this issue and opened a Pull Request with a verified fix: {{PR_URL}}`,
                   '',
@@ -1321,33 +1316,13 @@ const jobWorker = new Worker(
                   fileList,
                 ].join('\n');
 
-                await prisma.job.update({
-                  where: { id: jobId },
-                  data: {
-                    prUrl: forkPr.html_url,
-                    prNumber: forkPr.number,
-                    prBranch: safeFixBranch,
-                    issueSummary: issueSummary || null,
-                    status: 'CI_RUNNING',
-                  },
-                });
-
-                await appendJobLog(
-                  jobId,
-                  `Pull Request created on ${forkOwner}/${forkRepoName}: ${forkPr.html_url}. Scheduling non-blocking GitHub CI watch...`,
-                  'success'
-                );
-
-                // Item 21 & 27: Persist CI watch state in Redis (crash recovery) and hand off to delayed 'poll-ci' job!
                 const [upOwner, upRepo] = hasDistinctUpstream ? dbJob.upstreamFullName.split('/') : [null, null];
-                const ciState = {
+                const ciStateTemplate = {
                   jobId,
                   repositoryId,
                   branch: safeBranch,
                   prOwner: forkOwner,
                   prRepoName: forkRepoName,
-                  prNumber: forkPr.number,
-                  prUrl: forkPr.html_url,
                   fixBranch: safeFixBranch,
                   baseSha,
                   currentSha: commitSha,
@@ -1367,8 +1342,6 @@ const jobWorker = new Worker(
                         autoCommentIssue: Boolean(dbJob.autoCommentIssue && dbJob.issueNumber),
                         issueNumber: dbJob.issueNumber || null,
                         issueCommentBodyTemplate: commentBodyTemplate,
-                        forkPrUrl: forkPr.html_url,
-                        forkPrNumber: forkPr.number,
                       }
                     : null,
                   ownRepoIssueComment:
@@ -1377,7 +1350,7 @@ const jobWorker = new Worker(
                           owner: forkOwner,
                           repo: forkRepoName,
                           issueNumber: dbJob.issueNumber,
-                          body: commentBodyTemplate.replace('{{PR_URL}}', forkPr.html_url),
+                          bodyTemplate: commentBodyTemplate,
                         }
                       : null,
                   issueContext: isOssSolve
@@ -1394,16 +1367,140 @@ const jobWorker = new Worker(
                   roundsUsed: 0,
                   seenFingerprints: [],
                   rerunRunIds: [],
-                  startedAtMs: Date.now(),
                 };
 
-                await saveCIState(jobId, ciState);
-                await jobQueue.add(
-                  'poll-ci',
-                  { jobId, state: ciState },
-                  { delay: 15000, jobId: `poll-ci-${jobId}-init-${Date.now()}` }
-                );
-                handedOffToCIPoll = true;
+                await prisma.aIFix.updateMany({
+                  where: { jobAttempt: { jobId }, commitSha: null },
+                  data: { commitSha },
+                });
+
+                // Human-in-the-Loop (HITL): By default, pause AFTER resolving & pushing the branch
+                // and ask explicit human permission before creating ANY Pull Request!
+                const requirePrApproval = String(process.env.REQUIRE_PR_APPROVAL ?? 'true').toLowerCase() !== 'false';
+                if (requirePrApproval) {
+                  const prApprovalDraft = {
+                    jobId,
+                    repositoryId,
+                    forkOwner,
+                    forkRepoName,
+                    forkFullName: repo.fullName,
+                    head: safeFixBranch,
+                    base: safeBranch,
+                    commitSha,
+                    baseSha,
+                    title: forkPrTitle,
+                    body: forkPrBody,
+                    diffStat,
+                    diff: fullDiff,
+                    modifiedFiles,
+                    issueSummary: issueSummary || '',
+                    hasDistinctUpstream,
+                    upstreamFullName: dbJob.upstreamFullName || null,
+                    actionsDisabled: actionsPerms.enabled === false,
+                    actionsWarning: actionsPerms.enabled === false ? actionsPerms.instructions : null,
+                    ciStateTemplate,
+                    createdAt: new Date().toISOString(),
+                  };
+
+                  await savePRApprovalDraft(jobId, prApprovalDraft);
+                  await prisma.job.update({
+                    where: { id: jobId },
+                    data: {
+                      prBranch: safeFixBranch,
+                      issueSummary: issueSummary || null,
+                      status: 'VERIFYING',
+                    },
+                  });
+
+                  if (actionsPerms.enabled === false) {
+                    await appendJobLog(jobId, `Warning: ${actionsPerms.instructions}`, 'warning');
+                  }
+                  await appendJobLog(
+                    jobId,
+                    `Fix verified and committed on branch "${safeFixBranch}" (${commitSha.slice(0, 7)}). Awaiting your approval before creating Pull Request on ${forkOwner}/${forkRepoName} — review the diff and click "Approve & Create PR" (or Reject).`,
+                    'warning'
+                  );
+                  handedOffToCIPoll = true;
+                } else {
+                  if (actionsPerms.enabled === false) {
+                    await prisma.job.update({
+                      where: { id: jobId },
+                      data: {
+                        prBranch: safeFixBranch,
+                        issueSummary: issueSummary || null,
+                      },
+                    });
+                    await saveCIResult(jobId, {
+                      ciState: CI_STATES.NO_CI,
+                      ciPassed: false,
+                      reason: actionsPerms.instructions,
+                      finalSha: commitSha,
+                    });
+                    throw new Error(actionsPerms.instructions);
+                  }
+
+                  await appendJobLog(
+                    jobId,
+                    `Opening Pull Request on ${forkOwner}/${forkRepoName} (${safeFixBranch} -> ${safeBranch}) to trigger GitHub CI...`
+                  );
+
+                  const forkPr = await createPullRequest({
+                    token,
+                    owner: forkOwner,
+                    repo: forkRepoName,
+                    title: forkPrTitle,
+                    body: forkPrBody,
+                    head: safeFixBranch,
+                    base: safeBranch,
+                  });
+
+                  await prisma.job.update({
+                    where: { id: jobId },
+                    data: {
+                      prUrl: forkPr.html_url,
+                      prNumber: forkPr.number,
+                      prBranch: safeFixBranch,
+                      issueSummary: issueSummary || null,
+                      status: 'CI_RUNNING',
+                    },
+                  });
+
+                  await appendJobLog(
+                    jobId,
+                    `Pull Request created on ${forkOwner}/${forkRepoName}: ${forkPr.html_url}. Scheduling non-blocking GitHub CI watch...`,
+                    'success'
+                  );
+
+                  const ciState = {
+                    ...ciStateTemplate,
+                    prNumber: forkPr.number,
+                    prUrl: forkPr.html_url,
+                    upstreamDraft: ciStateTemplate.upstreamDraft
+                      ? {
+                          ...ciStateTemplate.upstreamDraft,
+                          forkPrUrl: forkPr.html_url,
+                          forkPrNumber: forkPr.number,
+                        }
+                      : null,
+                    ownRepoIssueComment: ciStateTemplate.ownRepoIssueComment
+                      ? {
+                          owner: ciStateTemplate.ownRepoIssueComment.owner,
+                          repo: ciStateTemplate.ownRepoIssueComment.repo,
+                          issueNumber: ciStateTemplate.ownRepoIssueComment.issueNumber,
+                          body: ciStateTemplate.ownRepoIssueComment.bodyTemplate.replace('{{PR_URL}}', forkPr.html_url),
+                        }
+                      : null,
+                    startedAtMs: Date.now(),
+                  };
+
+                  await saveCIState(jobId, ciState);
+                  await jobQueue.add(
+                    'poll-ci',
+                    { jobId, state: ciState },
+                    { delay: 15000, jobId: `poll-ci-${jobId}-init-${Date.now()}` }
+                  );
+                  handedOffToCIPoll = true;
+                }
               } else {
                 const pushErr = redactSecrets(pushRes.stderr || pushRes.stdout || 'Unknown git push error', [token]);
                 await appendJobLog(jobId, `Failed to push fix branch: ${pushErr}`, 'error');

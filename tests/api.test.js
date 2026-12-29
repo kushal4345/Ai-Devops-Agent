@@ -21,6 +21,7 @@ jest.mock('../src/workers/jobQueue', () => ({
       JSON.stringify({ timestamp: '2026-01-01T00:00:00.000Z', level: 'info', message: 'Test log' }),
     ]),
     get: jest.fn().mockResolvedValue(null),
+    set: jest.fn().mockResolvedValue('OK'),
     del: jest.fn().mockResolvedValue(1),
     rpush: jest.fn().mockResolvedValue(1),
   },
@@ -49,6 +50,7 @@ jest.mock('../src/services/githubService', () => ({
   createPullRequest: jest.fn(),
   createIssueComment: jest.fn(),
   createIssue: jest.fn(),
+  getActionsPermissions: jest.fn().mockResolvedValue({ enabled: true, instructions: null }),
 }));
 
 const app = require('../src/app');
@@ -421,5 +423,114 @@ describe('Backend API', () => {
       })
     );
     expect(redisConnection.del).toHaveBeenCalledWith('job:job-up-1:upstream_draft');
+  });
+
+  test('HITL: POST /api/jobs/:jobId/approve-pr creates PR only after user approval and schedules poll-ci', async () => {
+    const { redisConnection, jobQueue } = require('../src/workers/jobQueue');
+    prisma.job.findFirst.mockResolvedValueOnce({
+      id: 'job-hitl-1',
+      userId: 'user-1',
+      status: 'VERIFYING',
+      repository: { id: 'repo-1', fullName: 'kushal4345/demo' },
+    });
+    redisConnection.get.mockResolvedValueOnce(
+      JSON.stringify({
+        jobId: 'job-hitl-1',
+        repositoryId: 'repo-1',
+        forkOwner: 'kushal4345',
+        forkRepoName: 'demo',
+        forkFullName: 'kushal4345/demo',
+        head: 'autoops/issue-5-abc',
+        base: 'main',
+        commitSha: 'deadbeef123',
+        baseSha: 'base000',
+        title: 'fix: resolve #5',
+        body: 'Closes #5',
+        diff: 'diff --git a/a.js b/a.js\n-const x = 1;\n+const x = 2;',
+        modifiedFiles: [{ filePath: 'a.js', description: 'Fix x' }],
+        ciStateTemplate: {
+          jobId: 'job-hitl-1',
+          repositoryId: 'repo-1',
+          branch: 'main',
+          prOwner: 'kushal4345',
+          prRepoName: 'demo',
+          fixBranch: 'autoops/issue-5-abc',
+          baseSha: 'base000',
+          currentSha: 'deadbeef123',
+          testCmd: 'npm test',
+          isOssSolve: true,
+          hasDistinctUpstream: false,
+          attemptOffset: 1,
+          roundsUsed: 0,
+          seenFingerprints: [],
+          rerunRunIds: [],
+        },
+      })
+    );
+    githubService.getActionsPermissions.mockResolvedValueOnce({ enabled: true, instructions: null });
+    githubService.createPullRequest.mockResolvedValueOnce({
+      number: 14,
+      html_url: 'https://github.com/kushal4345/demo/pull/14',
+    });
+
+    const res = await request(app)
+      .post('/api/jobs/job-hitl-1/approve-pr')
+      .set('Authorization', `Bearer ${validToken}`)
+      .send({ title: 'fix: edited title by human' });
+
+    expect(res.status).toBe(201);
+    expect(res.body.prUrl).toBe('https://github.com/kushal4345/demo/pull/14');
+    expect(res.body.prNumber).toBe(14);
+    expect(res.body.status).toBe('CI_RUNNING');
+    expect(githubService.createPullRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner: 'kushal4345',
+        repo: 'demo',
+        title: 'fix: edited title by human',
+        head: 'autoops/issue-5-abc',
+        base: 'main',
+      })
+    );
+    expect(redisConnection.del).toHaveBeenCalledWith('job:job-hitl-1:pr_approval');
+    expect(redisConnection.set).toHaveBeenCalledWith(
+      'job:job-hitl-1:ci_state',
+      expect.any(String),
+      'EX',
+      expect.any(Number)
+    );
+    expect(jobQueue.add).toHaveBeenCalledWith(
+      'poll-ci',
+      expect.objectContaining({ jobId: 'job-hitl-1' }),
+      expect.objectContaining({ delay: 15000 })
+    );
+  });
+
+  test('HITL: POST /api/jobs/:jobId/reject-pr cancels job without creating a PR', async () => {
+    const { redisConnection } = require('../src/workers/jobQueue');
+    githubService.createPullRequest.mockClear();
+    prisma.job.findFirst.mockResolvedValueOnce({
+      id: 'job-hitl-2',
+      userId: 'user-1',
+      status: 'VERIFYING',
+    });
+    redisConnection.get.mockResolvedValueOnce(
+      JSON.stringify({ jobId: 'job-hitl-2', head: 'autoops/issue-6-def', base: 'main' })
+    );
+
+    const res = await request(app)
+      .post('/api/jobs/job-hitl-2/reject-pr')
+      .set('Authorization', `Bearer ${validToken}`)
+      .send({ reason: 'Wrong approach' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('CANCELLED');
+    expect(githubService.createPullRequest).not.toHaveBeenCalled();
+    expect(redisConnection.del).toHaveBeenCalledWith('job:job-hitl-2:pr_approval');
+    expect(prisma.job.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'job-hitl-2' },
+        data: expect.objectContaining({ status: 'CANCELLED' }),
+      })
+    );
   });
 });

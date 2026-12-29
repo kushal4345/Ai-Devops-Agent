@@ -1,6 +1,12 @@
 const prisma = require('../utils/prismaClient');
 const { jobQueue, redisConnection } = require('../workers/jobQueue');
-const { createPullRequest, createIssueComment } = require('../services/githubService');
+const {
+  createPullRequest,
+  createIssueComment,
+  getActionsPermissions,
+} = require('../services/githubService');
+
+const CI_STATE_TTL_SECONDS = 60 * 60 * 24; // 24 hours
 
 const VALID_JOB_TYPES = ['CI_FIX', 'OSS_SOLVE_ISSUE', 'OSS_FIND_ISSUE'];
 
@@ -153,6 +159,7 @@ const getJobStatus = async (req, res) => {
     let logs = [];
     let ciResult = null;
     let upstreamDraft = null;
+    let prApprovalDraft = null;
     try {
       const rawLogs = await redisConnection.lrange(`job:${jobId}:logs`, 0, -1);
       logs = rawLogs.map((entry) => {
@@ -163,9 +170,10 @@ const getJobStatus = async (req, res) => {
         }
       });
       if (typeof redisConnection.get === 'function') {
-        const [rawCiResult, rawDraft] = await Promise.all([
+        const [rawCiResult, rawDraft, rawApproval] = await Promise.all([
           redisConnection.get(`job:${jobId}:ci_result`),
           redisConnection.get(`job:${jobId}:upstream_draft`),
+          redisConnection.get(`job:${jobId}:pr_approval`),
         ]);
         if (rawCiResult) {
           try {
@@ -175,6 +183,14 @@ const getJobStatus = async (req, res) => {
         if (rawDraft) {
           try {
             upstreamDraft = JSON.parse(rawDraft);
+          } catch {}
+        }
+        if (rawApproval) {
+          try {
+            const parsed = JSON.parse(rawApproval);
+            // Strip internal ciStateTemplate from client response while exposing all human review fields
+            const { ciStateTemplate: _internal, ...publicDraft } = parsed;
+            prApprovalDraft = publicDraft;
           } catch {}
         }
       }
@@ -190,7 +206,15 @@ const getJobStatus = async (req, res) => {
         }))
       : [];
 
-    return res.json({ ...job, ciRuns: serializedCiRuns, logs, ciResult, upstreamDraft });
+    return res.json({
+      ...job,
+      ciRuns: serializedCiRuns,
+      logs,
+      ciResult,
+      upstreamDraft,
+      prApprovalDraft,
+      awaitingApproval: Boolean(prApprovalDraft),
+    });
   } catch (err) {
     console.error('[JobController] Error fetching job status:', err);
     return res.status(500).json({ error: 'Failed to fetch job status.' });
@@ -390,4 +414,213 @@ const publishUpstream = async (req, res) => {
   }
 };
 
-module.exports = { createJob, getJobStatus, getUserJobs, rerunJob, publishUpstream };
+// POST /api/jobs/:jobId/approve-pr
+// Human-in-the-Loop: After the bug is resolved and verified, the user reviews the diff and
+// explicitly approves creating the Pull Request (which then triggers non-blocking GitHub CI watch).
+const approvePR = async (req, res) => {
+  const { jobId } = req.params;
+  const userId = req.user.userId;
+  const { title, body, allowWithoutActions = false } = req.body || {};
+
+  try {
+    const job = await prisma.job.findFirst({
+      where: { id: jobId, userId },
+      include: { repository: true },
+    });
+
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found.' });
+    }
+
+    const rawApproval =
+      typeof redisConnection.get === 'function'
+        ? await redisConnection.get(`job:${jobId}:pr_approval`)
+        : null;
+    if (!rawApproval) {
+      return res.status(404).json({
+        error: 'No pending Pull Request approval found for this job.',
+      });
+    }
+
+    const draft = JSON.parse(rawApproval);
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { githubAccessToken: true },
+    });
+    const token = user?.githubAccessToken;
+    if (!token) {
+      return res.status(400).json({ error: 'GitHub access token not found for this user.' });
+    }
+
+    // Re-check GitHub Actions status on the fork so the user gets immediate feedback if Actions are disabled
+    if (!allowWithoutActions && typeof getActionsPermissions === 'function') {
+      const actionsPerms = await getActionsPermissions({
+        token,
+        owner: draft.forkOwner,
+        repo: draft.forkRepoName,
+      });
+      if (actionsPerms?.enabled === false) {
+        return res.status(400).json({
+          error: actionsPerms.instructions,
+          actionsDisabled: true,
+        });
+      }
+    }
+
+    const finalTitle = (title && String(title).trim()) || draft.title;
+    const finalBody = body !== undefined && String(body).trim() ? String(body) : draft.body;
+
+    const pr = await createPullRequest({
+      token,
+      owner: draft.forkOwner,
+      repo: draft.forkRepoName,
+      title: finalTitle,
+      body: finalBody,
+      head: draft.head,
+      base: draft.base,
+    });
+
+    await prisma.job.update({
+      where: { id: jobId },
+      data: {
+        prUrl: pr.html_url,
+        prNumber: pr.number,
+        prBranch: draft.head,
+        status: 'CI_RUNNING',
+      },
+    });
+
+    const baseTemplate = draft.ciStateTemplate || {
+      jobId,
+      repositoryId: draft.repositoryId,
+      branch: draft.base,
+      prOwner: draft.forkOwner,
+      prRepoName: draft.forkRepoName,
+      fixBranch: draft.head,
+      baseSha: draft.baseSha,
+      currentSha: draft.commitSha,
+      roundsUsed: 0,
+      seenFingerprints: [],
+      rerunRunIds: [],
+    };
+
+    const ciState = {
+      ...baseTemplate,
+      prNumber: pr.number,
+      prUrl: pr.html_url,
+      upstreamDraft: baseTemplate.upstreamDraft
+        ? {
+            ...baseTemplate.upstreamDraft,
+            forkPrUrl: pr.html_url,
+            forkPrNumber: pr.number,
+          }
+        : null,
+      ownRepoIssueComment: baseTemplate.ownRepoIssueComment
+        ? {
+            owner: baseTemplate.ownRepoIssueComment.owner,
+            repo: baseTemplate.ownRepoIssueComment.repo,
+            issueNumber: baseTemplate.ownRepoIssueComment.issueNumber,
+            body: (baseTemplate.ownRepoIssueComment.bodyTemplate || baseTemplate.ownRepoIssueComment.body || '').replace(
+              '{{PR_URL}}',
+              pr.html_url
+            ),
+          }
+        : null,
+      startedAtMs: Date.now(),
+    };
+
+    if (typeof redisConnection.del === 'function') {
+      await redisConnection.del(`job:${jobId}:pr_approval`);
+    }
+    if (typeof redisConnection.set === 'function') {
+      await redisConnection.set(`job:${jobId}:ci_state`, JSON.stringify(ciState), 'EX', CI_STATE_TTL_SECONDS);
+    }
+    if (typeof redisConnection.rpush === 'function') {
+      await redisConnection.rpush(
+        `job:${jobId}:logs`,
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'success',
+          message: `User approved Pull Request creation — opened ${pr.html_url}. Starting automated GitHub CI monitoring...`,
+        })
+      );
+    }
+
+    await jobQueue.add(
+      'poll-ci',
+      { jobId, state: ciState },
+      { delay: 15000, jobId: `poll-ci-${jobId}-approved-${Date.now()}` }
+    );
+
+    return res.status(201).json({
+      message: 'Pull Request approved and created! Automated CI monitoring has started.',
+      prUrl: pr.html_url,
+      prNumber: pr.number,
+      status: 'CI_RUNNING',
+    });
+  } catch (err) {
+    console.error('[JobController] Error approving PR:', err);
+    return res.status(500).json({
+      error: err?.response?.data?.message || 'Failed to create Pull Request after approval.',
+    });
+  }
+};
+
+// POST /api/jobs/:jobId/reject-pr
+// Human-in-the-Loop: Decline creating a PR and close the job cleanly.
+const rejectPR = async (req, res) => {
+  const { jobId } = req.params;
+  const userId = req.user.userId;
+  const { reason } = req.body || {};
+
+  try {
+    const job = await prisma.job.findFirst({
+      where: { id: jobId, userId },
+    });
+
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found.' });
+    }
+
+    const rawApproval =
+      typeof redisConnection.get === 'function'
+        ? await redisConnection.get(`job:${jobId}:pr_approval`)
+        : null;
+    if (!rawApproval) {
+      return res.status(404).json({
+        error: 'No pending Pull Request approval found for this job.',
+      });
+    }
+
+    if (typeof redisConnection.del === 'function') {
+      await redisConnection.del(`job:${jobId}:pr_approval`);
+    }
+
+    await prisma.job.update({
+      where: { id: jobId },
+      data: { status: 'CANCELLED', completedAt: new Date() },
+    });
+
+    if (typeof redisConnection.rpush === 'function') {
+      const suffix = reason ? ` (Reason: ${String(reason).slice(0, 200)})` : '';
+      await redisConnection.rpush(
+        `job:${jobId}:logs`,
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'warning',
+          message: `User declined Pull Request creation${suffix} — job cancelled without creating a PR.`,
+        })
+      );
+    }
+
+    return res.status(200).json({
+      message: 'Pull Request creation rejected. Job cancelled without creating a PR.',
+      status: 'CANCELLED',
+    });
+  } catch (err) {
+    console.error('[JobController] Error rejecting PR:', err);
+    return res.status(500).json({ error: 'Failed to reject Pull Request.' });
+  }
+};
+
+module.exports = { createJob, getJobStatus, getUserJobs, rerunJob, approvePR, rejectPR, publishUpstream };

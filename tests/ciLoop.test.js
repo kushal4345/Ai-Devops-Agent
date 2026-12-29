@@ -520,4 +520,14 @@ describe('Phase 5: Fork-First CI Loop, Honest States, Log Extraction & Delayed P
     expect(resumedState.fixBranch).toBe('autoops/issue-5-abc');
     expect(resumedState.prNumber).toBe(12);
   });
+
+  test('HITL: jobWorker pauses with pr_approval draft before creating any PR and jobController exposes approvePR/rejectPR', () => {
+    const workerSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'workers', 'jobWorker.js'), 'utf8');
+    expect(workerSrc).toContain('pr_approval');
+    expect(workerSrc).toContain('REQUIRE_PR_APPROVAL');
+
+    const jobController = require('../src/controllers/jobController');
+    expect(typeof jobController.approvePR).toBe('function');
+    expect(typeof jobController.rejectPR).toBe('function');
+  });
 });
