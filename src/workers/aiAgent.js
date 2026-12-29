@@ -28,6 +28,8 @@ const DEFAULT_GEMINI_MODELS = [
   "gemini-3.7-flash",
   "gemini-3.6-flash",
   "gemini-3.5-flash",
+  "gemini-2.5-pro",
+  "gemini-2.5-flash",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
 ];
@@ -278,6 +280,7 @@ const createGeminiClient = ({
   thinkingLevel = null,
   tools = [],
 }) => {
+  const supportsThinkingLevel = !/^gemini-2\./i.test(model);
   const resolvedThinking =
     thinkingLevel ||
     (model.includes("-pro") ||
@@ -289,15 +292,16 @@ const createGeminiClient = ({
   return {
     invoke: async (messages) => {
       const { systemInstruction, contents } = toGeminiPayloadMessages(messages);
+      const generationConfig = {
+        temperature,
+        maxOutputTokens,
+        ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: resolvedThinking } } : {}),
+      };
       const body = {
         ...(systemInstruction ? { systemInstruction } : {}),
         contents,
         ...(tools.length > 0 ? { tools: toGeminiTools(tools) } : {}),
-        generationConfig: {
-          temperature,
-          maxOutputTokens,
-          thinkingConfig: { thinkingLevel: resolvedThinking },
-        },
+        generationConfig,
       };
 
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;

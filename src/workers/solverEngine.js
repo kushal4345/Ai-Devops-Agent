@@ -1,6 +1,9 @@
 const crypto = require('crypto');
 const { runAgent: defaultRunAgent, parseTestCounts } = require('./aiAgent');
-const { solveWithAntigravity: defaultSolveWithAntigravity } = require('./antigravitySolver');
+const {
+  solveWithAntigravity: defaultSolveWithAntigravity,
+  repairUnifiedDiff,
+} = require('./antigravitySolver');
 const { shellQuote, redactSecrets } = require('../utils/shellSafety');
 
 const REPO_DIR = '/home/user/repo';
@@ -66,40 +69,45 @@ const selectEngine = ({
  * Apply a unified git diff patch to our E2B sandbox clone safely and collect modified files.
  */
 const applyPatchInSandbox = async (sandbox, patchText) => {
+  const cleanedPatch = repairUnifiedDiff(patchText) || String(patchText || '');
   const id = crypto.randomBytes(6).toString('hex');
   const patchPath = `/tmp/autoops-patch-${id}.diff`;
 
   if (sandbox?.files && typeof sandbox.files.write === 'function') {
-    await sandbox.files.write(patchPath, patchText);
+    await sandbox.files.write(patchPath, cleanedPatch);
   } else {
     let delim = `__AUTOOPS_PATCH_${id}__`;
-    while (patchText.includes(delim)) delim += '_X';
-    await runSandboxCmd(sandbox, `cat <<'${delim}' > ${shellQuote(patchPath)}\n${patchText}\n${delim}`, 15000);
+    while (cleanedPatch.includes(delim)) delim += '_X';
+    await runSandboxCmd(sandbox, `cat <<'${delim}' > ${shellQuote(patchPath)}\n${cleanedPatch}\n${delim}`, 15000);
   }
 
   try {
-    // 1. Dry-run check first (strict, then --whitespace=nowarn, then --3way)
+    // 1. Dry-run check in progressively more tolerant modes (strict -> --recount -> --recount --ignore-space-change --3way)
+    const candidateModes = [
+      '--whitespace=nowarn',
+      '--recount --whitespace=nowarn',
+      '--recount --ignore-space-change --3way --whitespace=nowarn',
+    ];
     let applyMode = '';
-    const checkStrict = await runSandboxCmd(
-      sandbox,
-      `cd ${shellQuote(REPO_DIR)} && git apply --check --whitespace=nowarn ${shellQuote(patchPath)}`
-    );
-    if (checkStrict.exitCode === 0) {
-      applyMode = '--whitespace=nowarn';
-    } else {
-      const check3way = await runSandboxCmd(
+    let lastErr = '';
+    for (const mode of candidateModes) {
+      const chk = await runSandboxCmd(
         sandbox,
-        `cd ${shellQuote(REPO_DIR)} && git apply --check --3way --whitespace=nowarn ${shellQuote(patchPath)}`
+        `cd ${shellQuote(REPO_DIR)} && git apply --check ${mode} ${shellQuote(patchPath)}`
       );
-      if (check3way.exitCode === 0) {
-        applyMode = '--3way --whitespace=nowarn';
-      } else {
-        return {
-          ok: false,
-          error: (check3way.stderr || checkStrict.stderr || 'git apply --check failed').trim().slice(0, 600),
-          modifiedFiles: [],
-        };
+      if (chk.exitCode === 0) {
+        applyMode = mode;
+        break;
       }
+      lastErr = (chk.stderr || chk.stdout || lastErr).trim();
+    }
+
+    if (!applyMode) {
+      return {
+        ok: false,
+        error: (lastErr || 'git apply --check failed').slice(0, 600),
+        modifiedFiles: [],
+      };
     }
 
     const applied = await runSandboxCmd(

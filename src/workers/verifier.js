@@ -691,6 +691,242 @@ const stageFixFilesOnly = async (sandbox, repoDir, modifiedFiles = [], runCmd = 
   return { ok: true, stagedFiles: toStage };
 };
 
+const parseSemverTuple = (raw) => {
+  const m = String(raw || '').trim().match(/v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/i);
+  if (!m) return null;
+  return {
+    major: parseInt(m[1], 10),
+    minor: m[2] !== undefined ? parseInt(m[2], 10) : 0,
+    patch: m[3] !== undefined ? parseInt(m[3], 10) : 0,
+  };
+};
+
+const compareSemver = (a, b) => {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return a.patch - b.patch;
+};
+
+/**
+ * Parse the target minimum Node.js version from an engines.node / .nvmrc / .node-version spec.
+ * For OR ranges (e.g. ">=20.19.0 <21 || >=22.12.0"), returns the highest branch minimum.
+ */
+const parseRequiredNodeVersion = (spec = '') => {
+  const text = String(spec || '').trim();
+  if (!text) return null;
+  const branches = text.split('||').map((b) => b.trim()).filter(Boolean);
+  let best = null;
+  for (const branch of branches) {
+    // Take the lower bound comparator (>=, ^, ~, >, or bare version), ignoring upper bounds (<, <=)
+    const tokens = branch.split(/\s+/).filter((t) => !/^<=?/.test(t));
+    const lowerToken = tokens.find((t) => /\d/.test(t)) || branch;
+    const parsed = parseSemverTuple(lowerToken);
+    if (parsed && (!best || compareSemver(parsed, best) > 0)) {
+      best = parsed;
+    }
+  }
+  return best;
+};
+
+/**
+ * Check whether an installed Node.js version (e.g. "v20.20.2") satisfies an engines.node / .nvmrc range.
+ */
+const isNodeVersionSatisfied = (currentVersionStr, spec = '') => {
+  const cur = parseSemverTuple(currentVersionStr);
+  if (!cur) return true;
+  const text = String(spec || '').trim();
+  if (!text) return true;
+
+  const branches = text.split('||').map((b) => b.trim()).filter(Boolean);
+  for (const branch of branches) {
+    const parts = branch.match(/(?:>=|<=|>|<|\^|~|=)?\s*v?\d+(?:\.\d+|\.x|\.\*){0,2}/gi);
+    if (!parts || parts.length === 0) continue;
+
+    let branchOk = true;
+    for (const part of parts) {
+      const cleaned = part.replace(/\s+/g, '');
+      const opMatch = cleaned.match(/^(>=|<=|>|<|\^|~|=)?(.+)$/);
+      const op = opMatch?.[1] || '';
+      const target = parseSemverTuple(opMatch?.[2] || '');
+      if (!target) continue;
+
+      if (op === '>=') {
+        if (compareSemver(cur, target) < 0) branchOk = false;
+      } else if (op === '>') {
+        if (compareSemver(cur, target) <= 0) branchOk = false;
+      } else if (op === '<=') {
+        if (compareSemver(cur, target) > 0) branchOk = false;
+      } else if (op === '<') {
+        if (compareSemver(cur, target) >= 0) branchOk = false;
+      } else if (op === '^') {
+        if (cur.major !== target.major || compareSemver(cur, target) < 0) branchOk = false;
+      } else if (op === '~') {
+        if (cur.major !== target.major || cur.minor !== target.minor || compareSemver(cur, target) < 0) {
+          branchOk = false;
+        }
+      } else {
+        // Bare major ("22" or "22.x") or exact version
+        if (cur.major < target.major || compareSemver(cur, target) < 0) branchOk = false;
+      }
+    }
+    if (branchOk) return true;
+  }
+
+  return false;
+};
+
+/**
+ * Extract a required Node.js semver range from runtime error logs when a tool/framework
+ * (e.g. Astro, Vite, Next, Yarn, npm) rejects the sandbox's installed Node.js version.
+ */
+const detectNodeVersionRequirementFromLogs = (logs = '') => {
+  const text = String(logs || '');
+  if (!text) return null;
+  const patterns = [
+    /upgrade\s+Node(?:\.js)?\s+to\s+a\s+supported\s+version:\s*["']?([^"'\n]+)["']?/i,
+    /Node(?:\.js)?\s+version\s+(?:required|must be|of)\s*[: ]+["']?((?:>=|>|\^|~|v?\d)[^"'\n,;]+)["']?/i,
+    /engine\s+["']?node["']?\s+is\s+incompatible[^\n]*Expected\s+version\s+["']([^"']+)["']/i,
+    /wanted:\s*\{\s*["']node["']\s*:\s*["']([^"']+)["']\s*\}/i,
+    /requires\s+Node(?:\.js)?\s+((?:>=|>|\^|~|v?\d)[^\s\n,;]+)/i,
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (m && m[1] && /\d/.test(m[1])) {
+      return m[1].trim();
+    }
+  }
+  return null;
+};
+
+/**
+ * Inspect .nvmrc, .node-version, .tool-versions, and package.json (engines.node / volta.node) in the sandbox
+ * (or use an explicit requirement extracted from runtime error output).
+ * If the sandbox's Node.js runtime is older than required (e.g. E2B default v20.20.2 when a repo
+ * requires >=22.23.4), automatically download & activate the matching official Node.js release.
+ */
+const ensureRequiredNodeVersion = async (
+  sandbox,
+  { explicitRequiredSpec = null, runCmd = defaultRunSandboxCommand, log = null } = {}
+) => {
+  const curRes = await runCmd(sandbox, 'node -v 2>/dev/null || true', 10000);
+  const currentVersion = (curRes.stdout || '').trim();
+  if (!currentVersion) {
+    return { upgraded: false, fromVersion: null, toVersion: null, requiredSpec: null };
+  }
+
+  let requiredSpec = String(explicitRequiredSpec || '').trim();
+
+  if (!requiredSpec) {
+    const nvmrcRes = await runCmd(
+      sandbox,
+      `cd ${shellQuote(REPO_DIR)} && (cat .nvmrc 2>/dev/null || cat .node-version 2>/dev/null || true)`,
+      10000
+    );
+    if (nvmrcRes.exitCode === 0 && (nvmrcRes.stdout || '').trim()) {
+      requiredSpec = nvmrcRes.stdout.trim().split('\n')[0].trim();
+    }
+  }
+
+  if (!requiredSpec) {
+    const toolVerRes = await runCmd(sandbox, `cd ${shellQuote(REPO_DIR)} && cat .tool-versions 2>/dev/null || true`, 10000);
+    const tvMatch = (toolVerRes.stdout || '').match(/^\s*nodejs\s+(\S+)/m);
+    if (tvMatch) requiredSpec = tvMatch[1].trim();
+  }
+
+  if (!requiredSpec) {
+    const pkgRes = await runCmd(sandbox, `cd ${shellQuote(REPO_DIR)} && cat package.json 2>/dev/null`, 10000);
+    if (pkgRes.exitCode === 0 && (pkgRes.stdout || '').trim()) {
+      try {
+        const pkg = JSON.parse(pkgRes.stdout);
+        requiredSpec = String(pkg?.engines?.node || pkg?.volta?.node || '').trim();
+      } catch {
+        // Ignore malformed package.json
+      }
+    }
+  }
+
+  if (!requiredSpec || isNodeVersionSatisfied(currentVersion, requiredSpec)) {
+    return {
+      upgraded: false,
+      fromVersion: currentVersion,
+      toVersion: currentVersion,
+      requiredSpec: requiredSpec || null,
+    };
+  }
+
+  const target = parseRequiredNodeVersion(requiredSpec);
+  if (!target) {
+    return { upgraded: false, fromVersion: currentVersion, toVersion: currentVersion, requiredSpec };
+  }
+
+  if (log) {
+    await log(
+      `Sandbox Node.js ${currentVersion} does not satisfy project requirement "${requiredSpec}" — installing Node.js >= v${target.major}.${target.minor}.${target.patch}...`,
+      'info'
+    );
+  }
+
+  // Resolve the latest matching official release from nodejs.org/dist/index.json using existing Node fetch()
+  const resolverScript = [
+    `const req = ${JSON.stringify(target)};`,
+    `fetch('https://nodejs.org/dist/index.json').then(r => r.json()).then(list => {`,
+    `  const parse = (v) => { const m = v.match(/v(\\d+)\\.(\\d+)\\.(\\d+)/); return m ? [+m[1], +m[2], +m[3]] : [0,0,0]; };`,
+    `  const cmp = (a, b) => a[0]-b[0] || a[1]-b[1] || a[2]-b[2];`,
+    `  const minT = [req.major, req.minor, req.patch];`,
+    `  const sameMajor = list.find(x => { const t = parse(x.version); return t[0] === req.major && cmp(t, minT) >= 0; });`,
+    `  const ltsHigher = list.find(x => x.lts && cmp(parse(x.version), minT) >= 0);`,
+    `  const nextEven = list.find(x => { const t = parse(x.version); return t[0] > req.major && t[0] % 2 === 0 && cmp(t, minT) >= 0; });`,
+    `  const anyHigher = list.find(x => cmp(parse(x.version), minT) >= 0);`,
+    `  const picked = (sameMajor || ltsHigher || nextEven || anyHigher);`,
+    `  if (!picked) process.exit(1);`,
+    `  console.log(picked.version);`,
+    `}).catch(() => process.exit(1));`,
+  ].join(' ');
+
+  const installScript = [
+    'set -e',
+    `TARGET_VER=$(node -e ${shellQuote(resolverScript)})`,
+    'ARCH=$(uname -m)',
+    'if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then NODE_ARCH="arm64"; else NODE_ARCH="x64"; fi',
+    'URL="https://nodejs.org/dist/${TARGET_VER}/node-${TARGET_VER}-linux-${NODE_ARCH}.tar.gz"',
+    'rm -rf /tmp/node-autoops && mkdir -p /tmp/node-autoops',
+    'curl -fsSL "$URL" | tar -xz -C /tmp/node-autoops --strip-components=1',
+    'SUDO=""; if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -n"; fi',
+    'NODE_DIR=$(dirname "$(which node)")',
+    'for BIN in node npm npx corepack; do',
+    '  if [ -x "/tmp/node-autoops/bin/$BIN" ]; then',
+    '    $SUDO ln -sf "/tmp/node-autoops/bin/$BIN" "/usr/local/bin/$BIN" 2>/dev/null || true',
+    '    if [ -n "$NODE_DIR" ] && [ "$NODE_DIR" != "/usr/local/bin" ]; then',
+    '      $SUDO ln -sf "/tmp/node-autoops/bin/$BIN" "$NODE_DIR/$BIN" 2>/dev/null || true',
+    '    fi',
+    '  fi',
+    'done',
+    'hash -r 2>/dev/null || true',
+    'node -v',
+  ].join('\n');
+
+  const upgradeRes = await runCmd(sandbox, installScript, 120000);
+  const newVerRes = await runCmd(sandbox, 'node -v 2>/dev/null || true', 10000);
+  const toVersion = (newVerRes.stdout || '').trim() || (upgradeRes.stdout || '').trim().split('\n').pop();
+  const upgraded = Boolean(toVersion && toVersion !== currentVersion && isNodeVersionSatisfied(toVersion, requiredSpec));
+
+  if (log) {
+    if (upgraded) {
+      await log(
+        `Upgraded sandbox Node.js ${currentVersion} -> ${toVersion} (satisfies "${requiredSpec}").`,
+        'success'
+      );
+    } else {
+      await log(
+        `Warning: Could not upgrade sandbox Node.js from ${currentVersion} to satisfy "${requiredSpec}" (${(upgradeRes.stderr || upgradeRes.stdout || '').slice(0, 180)}).`,
+        'warning'
+      );
+    }
+  }
+
+  return { upgraded, fromVersion: currentVersion, toVersion, requiredSpec };
+};
+
 module.exports = {
   syncFromLatestUpstream,
   discoverVerificationCommands,
@@ -698,4 +934,8 @@ module.exports = {
   compareWithBaselineFailures,
   createRealVerifier,
   stageFixFilesOnly,
+  parseRequiredNodeVersion,
+  isNodeVersionSatisfied,
+  detectNodeVersionRequirementFromLogs,
+  ensureRequiredNodeVersion,
 };

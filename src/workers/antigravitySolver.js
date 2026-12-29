@@ -74,17 +74,131 @@ const extractInteractionText = (interaction = {}) => {
 };
 
 /**
+ * Repair common formatting defects in LLM-emitted unified diffs so `git apply` succeeds cleanly:
+ * - Converts completely empty lines inside hunks into single-space context lines (" ")
+ * - Recomputes accurate @@ -oldStart,oldCount +newStart,newCount @@ hunk line counts
+ * - Strips stray prose outside diff sections and guarantees a trailing newline
+ */
+const repairUnifiedDiff = (rawPatch) => {
+  let text = String(rawPatch || '').replace(/\r\n/g, '\n').trim();
+  const fence = text.match(/^```(?:diff|patch)?\s*\n([\s\S]*?)\n```$/i);
+  if (fence) text = fence[1].trim();
+  if (!text) return '';
+
+  const rawLines = text.split('\n');
+  const startIdx = rawLines.findIndex((l) => l.startsWith('diff --git ') || l.startsWith('--- '));
+  if (startIdx === -1) return '';
+
+  const lines = rawLines.slice(startIdx);
+  const out = [];
+  let i = 0;
+
+  const isHeaderLine = (l) =>
+    l.startsWith('diff --git ') ||
+    l.startsWith('index ') ||
+    l.startsWith('--- ') ||
+    l.startsWith('+++ ') ||
+    l.startsWith('new file mode ') ||
+    l.startsWith('deleted file mode ') ||
+    l.startsWith('old mode ') ||
+    l.startsWith('new mode ') ||
+    l.startsWith('similarity index ') ||
+    l.startsWith('rename from ') ||
+    l.startsWith('rename to ') ||
+    l.startsWith('copy from ') ||
+    l.startsWith('copy to ') ||
+    l.startsWith('Binary files ');
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (isHeaderLine(line)) {
+      out.push(line);
+      i++;
+      continue;
+    }
+
+    const hunkMatch = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/);
+    if (hunkMatch) {
+      const oldStart = parseInt(hunkMatch[1], 10);
+      const newStart = parseInt(hunkMatch[3], 10);
+      const heading = hunkMatch[5] || '';
+      i++;
+
+      const body = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (cur.startsWith('diff --git ') || cur.startsWith('@@ ')) break;
+        if (cur.startsWith('--- ') && i + 1 < lines.length && lines[i + 1].startsWith('+++ ')) break;
+
+        if (cur === '') {
+          // Empty line inside hunk: only keep as blank context line (" ") if another hunk line follows
+          let k = i + 1;
+          while (k < lines.length && lines[k] === '') k++;
+          const nextNonEmpty = lines[k];
+          const moreHunkLinesFollow =
+            nextNonEmpty !== undefined &&
+            !nextNonEmpty.startsWith('diff --git ') &&
+            !nextNonEmpty.startsWith('@@ ') &&
+            !(nextNonEmpty.startsWith('--- ') && lines[k + 1]?.startsWith('+++ ')) &&
+            (nextNonEmpty.startsWith(' ') ||
+              nextNonEmpty.startsWith('+') ||
+              nextNonEmpty.startsWith('-') ||
+              nextNonEmpty.startsWith('\\ No newline at end of file'));
+          if (moreHunkLinesFollow) {
+            body.push(' ');
+          }
+          i++;
+          continue;
+        }
+
+        if (
+          cur.startsWith(' ') ||
+          cur.startsWith('+') ||
+          cur.startsWith('-') ||
+          cur.startsWith('\\ No newline at end of file')
+        ) {
+          body.push(cur);
+          i++;
+          continue;
+        }
+
+        // Stop if trailing prose appeared after the diff
+        break;
+      }
+
+      let oldCount = 0;
+      let newCount = 0;
+      for (const b of body) {
+        if (b.startsWith(' ')) {
+          oldCount++;
+          newCount++;
+        } else if (b.startsWith('-')) {
+          oldCount++;
+        } else if (b.startsWith('+')) {
+          newCount++;
+        }
+      }
+
+      out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${heading}`);
+      out.push(...body);
+      continue;
+    }
+
+    // Skip blank separator lines between file diffs
+    if (line === '') {
+      i++;
+      continue;
+    }
+    i++;
+  }
+
+  return out.length > 0 ? `${out.join('\n')}\n` : '';
+};
+
+/**
  * Normalize a unified git diff patch returned by the agent.
  */
-const normalizePatchText = (rawPatch) => {
-  let p = String(rawPatch || '').replace(/\r\n/g, '\n').trim();
-  // Strip outer markdown fence if nested inside <git_patch>
-  const fence = p.match(/^```(?:diff|patch)?\s*\n([\s\S]*?)\n```$/i);
-  if (fence) p = fence[1].trim();
-  if (!p) return '';
-  // Ensure trailing newline (git apply requires trailing newline on patches)
-  return `${p}\n`;
-};
+const normalizePatchText = (rawPatch) => repairUnifiedDiff(rawPatch);
 
 /**
  * Parse `{ patch, summary, blockedReason }` from Antigravity's final response text.
@@ -195,7 +309,7 @@ const buildAntigravityPrompt = ({ repo, baseSha, issue, ciFailure, isContinuatio
     '4. Make the SMALLEST COMPLETE FIX for the root cause. Never skip, delete, or weaken existing tests or CI checks to make them pass.',
     '5. ADD a focused regression test covering the fixed bug (when tests exist in the affected package/repo).',
     '6. RUN the relevant tests, lint, and typecheck commands and confirm they pass.',
-    '7. Generate the final unified git diff including any newly added files (`git add -N <new_files> && git diff` — do NOT include untracked temporary/build artifacts or lockfile churn unless required).',
+    '7. Generate the final unified git diff including any newly added files (`git add -N <new_files> && git diff` — do NOT include untracked temporary/build artifacts or lockfile churn unless required). Paste the EXACT raw stdout of `git diff` verbatim inside <git_patch> without hand-editing hunks or stripping leading spaces on blank lines.',
     '8. If the issue is ALREADY FIXED at this commit, or is NOT SOLVABLE from the repository code alone (e.g., requires missing external credentials, private service, or non-code action), do NOT invent a fake patch — return a concise explanation inside <blocked_reason>...</blocked_reason> instead.',
     '',
     'OUTPUT FORMAT (strictly follow one of these two formats at the end of your final message):',
@@ -452,6 +566,7 @@ module.exports = {
   DEFAULT_ANTIGRAVITY_MAX_TOTAL_TOKENS,
   buildCleanPublicRepoUrl,
   extractInteractionText,
+  repairUnifiedDiff,
   parseAntigravityResponse,
   buildAntigravityPrompt,
   solveWithAntigravity,

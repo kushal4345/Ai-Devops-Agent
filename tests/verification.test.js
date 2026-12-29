@@ -268,4 +268,54 @@ describe('Phase 4: Real Verification Pipeline (Items 17-20)', () => {
     expect(workerSrc).not.toMatch(/git add -A/);
     expect(ciSrc).not.toMatch(/git add -A/);
   });
+
+  test('ensureRequiredNodeVersion detects package.json engines.node >=22.23.4 and upgrades older sandbox Node v20.20.2', async () => {
+    const {
+      parseRequiredNodeVersion,
+      isNodeVersionSatisfied,
+      detectNodeVersionRequirementFromLogs,
+      ensureRequiredNodeVersion,
+    } = require('../src/workers/verifier');
+
+    expect(typeof parseRequiredNodeVersion).toBe('function');
+    expect(typeof isNodeVersionSatisfied).toBe('function');
+    expect(typeof detectNodeVersionRequirementFromLogs).toBe('function');
+    expect(typeof ensureRequiredNodeVersion).toBe('function');
+
+    expect(
+      detectNodeVersionRequirementFromLogs(
+        'Node.js v20.20.2 is not supported by Astro!\nPlease upgrade Node.js to a supported version: ">=22.23.4"'
+      )
+    ).toBe('>=22.23.4');
+
+    expect(parseRequiredNodeVersion('>=22.23.4')).toEqual({ major: 22, minor: 23, patch: 4 });
+    expect(parseRequiredNodeVersion('^22.12.0')).toEqual({ major: 22, minor: 12, patch: 0 });
+    expect(parseRequiredNodeVersion('v24')).toEqual({ major: 24, minor: 0, patch: 0 });
+
+    expect(isNodeVersionSatisfied('v20.20.2', '>=22.23.4')).toBe(false);
+    expect(isNodeVersionSatisfied('v22.23.4', '>=22.23.4')).toBe(true);
+    expect(isNodeVersionSatisfied('v22.24.0', '>=22.23.4')).toBe(true);
+    expect(isNodeVersionSatisfied('v20.20.2', '>=20.19.0 <21.0.0 || >=22.12.0')).toBe(true);
+
+    const ranCmds = [];
+    let nodeVer = 'v20.20.2';
+    const runCmd = jest.fn(async (_sb, cmd) => {
+      ranCmds.push(cmd);
+      if (cmd.includes('nodejs.org/dist')) {
+        nodeVer = 'v22.24.0';
+        return { exitCode: 0, stdout: 'v22.24.0\n', stderr: '' };
+      }
+      if (cmd.trim().startsWith('node -v')) return { exitCode: 0, stdout: `${nodeVer}\n`, stderr: '' };
+      if (cmd.includes('cat package.json')) {
+        return { exitCode: 0, stdout: JSON.stringify({ engines: { node: '>=22.23.4' } }), stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: '' };
+    });
+
+    const res = await ensureRequiredNodeVersion({}, { runCmd });
+    expect(res.upgraded).toBe(true);
+    expect(res.fromVersion).toBe('v20.20.2');
+    expect(res.toVersion).toBe('v22.24.0');
+    expect(ranCmds.some((c) => c.includes('nodejs.org/dist'))).toBe(true);
+  });
 });

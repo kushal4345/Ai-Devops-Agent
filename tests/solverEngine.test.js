@@ -365,4 +365,55 @@ describe('Phase 2: Antigravity Solver Engine & Unified Solver Interface', () => 
     expect(result.blockedReason).toContain('already resolved');
     expect(builtinFn).not.toHaveBeenCalled();
   });
+
+  test('repairUnifiedDiff fixes missing blank-line leading spaces and wrong hunk counts, and applyPatchInSandbox tries --recount', async () => {
+    const { repairUnifiedDiff } = require('../src/workers/antigravitySolver');
+    const { applyPatchInSandbox } = require('../src/workers/solverEngine');
+    expect(typeof repairUnifiedDiff).toBe('function');
+
+    // Classic LLM corrupt patch: wrong hunk count (says 5,6 instead of 4,4) AND empty line "" instead of " " inside hunk!
+    const brokenPatch = [
+      'diff --git a/docs/routing.mdx b/docs/routing.mdx',
+      '--- a/docs/routing.mdx',
+      '+++ b/docs/routing.mdx',
+      '@@ -118,5 +118,6 @@',
+      ' ### String paths',
+      '',
+      '-String paths match requests exactly.',
+      '+String paths match literal request paths.',
+      ' Next paragraph.',
+    ].join('\n');
+
+    const repaired = repairUnifiedDiff(brokenPatch);
+    expect(repaired).toContain('@@ -118,4 +118,4 @@');
+    // Blank context line inside hunk MUST have a leading space so git apply does not throw "corrupt patch"
+    expect(repaired).toContain(' ### String paths\n \n-String paths');
+    expect(repaired.endsWith('\n')).toBe(true);
+
+    // applyPatchInSandbox retries with --recount when strict check fails
+    const cmds = [];
+    const sandbox = {
+      files: { write: jest.fn(async () => {}) },
+      commands: {
+        run: jest.fn(async (cmd) => {
+          cmds.push(cmd);
+          if (cmd.includes('git apply --check --whitespace=nowarn')) {
+            return { exitCode: 1, stdout: '', stderr: 'error: corrupt patch at line 13' };
+          }
+          if (cmd.includes('git apply --check --recount')) {
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }
+          if (cmd.includes('git status --porcelain')) {
+            return { exitCode: 0, stdout: ' M docs/routing.mdx\n', stderr: '' };
+          }
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }),
+      },
+    };
+
+    const applied = await applyPatchInSandbox(sandbox, brokenPatch);
+    expect(applied.ok).toBe(true);
+    expect(applied.modifiedFiles[0].filePath).toBe('docs/routing.mdx');
+    expect(cmds.some((c) => c.includes('--recount'))).toBe(true);
+  });
 });

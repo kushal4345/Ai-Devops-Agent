@@ -34,6 +34,8 @@ const {
   extractFailureSignatures,
   createRealVerifier,
   stageFixFilesOnly,
+  detectNodeVersionRequirementFromLogs,
+  ensureRequiredNodeVersion,
 } = require('./verifier');
 const {
   shellQuote,
@@ -499,6 +501,11 @@ const handleCIPollJob = async (job) => {
       `cd ${shellQuote(REPO_DIR)} && git config user.name ${shellQuote(gitAuthor)} && git config user.email ${shellQuote(gitEmail)}`
     );
 
+    await ensureRequiredNodeVersion(sandbox, {
+      runCmd: runSandboxCommand,
+      log: (msg, level) => appendJobLog(jobId, msg, level),
+    });
+
     const projectInfo = await detectProjectCommands(sandbox);
     const discoveredCommands = await discoverVerificationCommands(sandbox, runSandboxCommand);
     if (!projectInfo.isMonorepo && projectInfo.installCmd) {
@@ -841,6 +848,10 @@ const jobWorker = new Worker(
           where: { id: jobId },
           data: { status: 'ANALYZING' },
         });
+        await ensureRequiredNodeVersion(sandbox, {
+          runCmd: runSandboxCommand,
+          log: (msg, level) => appendJobLog(jobId, msg, level),
+        });
         const projectInfo = await detectProjectCommands(sandbox);
         const discoveredCommands = await discoverVerificationCommands(sandbox, runSandboxCommand);
         const {
@@ -916,11 +927,33 @@ const jobWorker = new Worker(
           initialLogs = `Monorepo (${packageManager}). Scoped affected-package verification will run after edits.`;
         } else {
           await appendJobLog(jobId, `Running baseline checks (${testCmd})...`);
-          const startTime = Date.now();
-          const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCmd}`);
+          let startTime = Date.now();
+          let execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCmd}`);
           durationMs = Date.now() - startTime;
           initialLogs = `${execution.stdout || ''}\n${execution.stderr || ''}`.trim();
           isFixed = execution.exitCode === 0;
+
+          // If baseline failed because a framework/tool (e.g. Astro, Vite) requires a newer Node.js than E2B's default,
+          // upgrade Node.js to the reported version and re-run baseline checks for real!
+          if (!isFixed) {
+            const detectedNodeSpec = detectNodeVersionRequirementFromLogs(initialLogs);
+            if (detectedNodeSpec) {
+              const upRes = await ensureRequiredNodeVersion(sandbox, {
+                explicitRequiredSpec: detectedNodeSpec,
+                runCmd: runSandboxCommand,
+                log: (msg, level) => appendJobLog(jobId, msg, level),
+              });
+              if (upRes.upgraded) {
+                await appendJobLog(jobId, `Re-running baseline checks (${testCmd}) with Node.js ${upRes.toVersion}...`);
+                startTime = Date.now();
+                execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCmd}`);
+                durationMs = Date.now() - startTime;
+                initialLogs = `${execution.stdout || ''}\n${execution.stderr || ''}`.trim();
+                isFixed = execution.exitCode === 0;
+              }
+            }
+          }
+
           initialCounts = parseTestCounts(initialLogs, isFixed);
           if (!isFixed) {
             baselineFailures = extractFailureSignatures(initialLogs);

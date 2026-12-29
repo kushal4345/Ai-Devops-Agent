@@ -294,6 +294,11 @@ describe('Phase 3: Builtin Agent Overhaul (Items 8-16)', () => {
     const firstLiteIdx = DEFAULT_GEMINI_MODELS.findIndex((m) => m.includes('flash-lite'));
     const lastNonLiteIdx = DEFAULT_GEMINI_MODELS.reduce((acc, m, i) => (m.includes('flash-lite') ? acc : i), -1);
     expect(firstLiteIdx).toBeGreaterThan(lastNonLiteIdx);
+    // Reliable Gemini 2.5 Pro/Flash fallbacks included ahead of flash-lite
+    expect(DEFAULT_GEMINI_MODELS).toContain('gemini-2.5-pro');
+    expect(DEFAULT_GEMINI_MODELS).toContain('gemini-2.5-flash');
+    expect(DEFAULT_GEMINI_MODELS.indexOf('gemini-2.5-pro')).toBeLessThan(firstLiteIdx);
+    expect(DEFAULT_GEMINI_MODELS.indexOf('gemini-2.5-flash')).toBeLessThan(firstLiteIdx);
 
     // Live model validation drops invalid models
     const mockHttp = {
@@ -330,6 +335,11 @@ describe('Phase 3: Builtin Agent Overhaul (Items 8-16)', () => {
     await client.invoke([new HumanMessage('hello')]);
     expect(['MEDIUM', 'HIGH']).toContain(postedBody.generationConfig.thinkingConfig.thinkingLevel);
     expect(postedBody.generationConfig.maxOutputTokens).toBe(32768);
+
+    // Gemini 2.5 models must NOT receive thinkingLevel (uses thinkingBudget / default thinking instead)
+    const client25 = createGeminiClient({ model: 'gemini-2.5-pro', apiKey: 'k' });
+    await client25.invoke([new HumanMessage('hello')]);
+    expect(postedBody.generationConfig.thinkingConfig?.thinkingLevel).toBeUndefined();
 
     // Large context must NOT shrink to Groq when Gemini is cooling down — wait for Gemini instead!
     const calledProviders = [];
