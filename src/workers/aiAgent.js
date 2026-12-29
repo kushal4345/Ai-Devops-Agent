@@ -3,10 +3,40 @@ const { ChatGroq } = require("@langchain/groq");
 const { DynamicStructuredTool } = require("@langchain/core/tools");
 const { ToolNode } = require("@langchain/langgraph/prebuilt");
 const { z } = require("zod");
-const { HumanMessage, SystemMessage } = require("@langchain/core/messages");
+const { HumanMessage, SystemMessage, ToolMessage, AIMessage } = require("@langchain/core/messages");
 
 const MAX_ATTEMPTS = 5;
 const REPO_DIR = "/home/user/repo";
+
+// Verified active Groq tool-calling models (each has its own independent TPM bucket)
+const DEFAULT_GROQ_MODELS = [
+  "openai/gpt-oss-20b",
+  "openai/gpt-oss-120b",
+  "qwen/qwen3.8-27b",
+];
+
+// Conservative per-call input budget so prompt + completion stays safely under Groq's 8,000 TPM limit
+const MAX_INPUT_TOKEN_BUDGET = 5200;
+const MAX_COMPLETION_TOKENS = 2048;
+
+const getModelChain = () => {
+  const primary = (process.env.GROQ_MODEL || "").trim();
+  const extra = (process.env.GROQ_FALLBACK_MODELS || "")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  const ordered = [primary, ...extra, ...DEFAULT_GROQ_MODELS].filter(Boolean);
+  return Array.from(new Set(ordered));
+};
+
+/**
+ * Rough token estimator (~3.5 chars per token for code + English).
+ */
+const estimateTokens = (text) => {
+  if (!text) return 0;
+  return Math.ceil(String(text).length / 3.5);
+};
 
 /**
  * Run a command in E2B sandbox without throwing on non-zero exit codes.
@@ -157,23 +187,387 @@ const parseDiscoveredIssues = (rawText) => {
     });
 };
 
-const invokeModelWithRetry = async (model, messages, log) => {
-  for (let retry = 0; retry < 3; retry++) {
+const getMessageType = (msg) => {
+  if (!msg) return "unknown";
+  if (typeof msg._getType === "function") return msg._getType();
+  if (typeof msg.getType === "function") return msg.getType();
+  return msg.type || "unknown";
+};
+
+const estimateMessageTokens = (msg) => {
+  let chars = extractTextContent(msg?.content).length;
+  if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) {
     try {
-      return await model.invoke(messages);
-    } catch (err) {
-      const msg = err?.message || "";
-      if ((err?.status === 429 || msg.includes("429") || msg.includes("rate_limit_exceeded")) && retry < 2) {
-        const match = msg.match(/try again in ([\d.]+)s/i);
-        const waitMs = Math.min(Math.ceil((match ? parseFloat(match[1]) : 15) * 1000) + 1000, 30000);
-        await log(`Groq rate limit hit — waiting ${Math.round(waitMs / 1000)}s before retrying...`, "warning");
-        await new Promise((r) => setTimeout(r, waitMs));
-        continue;
-      }
-      throw err;
+      chars += JSON.stringify(msg.tool_calls).length;
+    } catch {
+      chars += 200;
     }
   }
-  throw new Error("Model invocation failed after retries.");
+  return estimateTokens("x".repeat(chars)) + 16;
+};
+
+/**
+ * Group messages into atomic turns so an AIMessage with tool_calls is NEVER
+ * separated from its matching ToolMessage responses.
+ */
+const groupMessageTurns = (messages) => {
+  const turns = [];
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+    const type = getMessageType(msg);
+    if (type === "ai" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      const group = [msg];
+      i++;
+      while (i < messages.length && getMessageType(messages[i]) === "tool") {
+        group.push(messages[i]);
+        i++;
+      }
+      turns.push(group);
+    } else if (type === "tool") {
+      // Skip stray orphaned tool messages defensively
+      i++;
+    } else {
+      turns.push([msg]);
+      i++;
+    }
+  }
+  return turns;
+};
+
+/**
+ * Compact conversation history while preserving accuracy and tool-call pairing:
+ * - Always keeps the initial HumanMessage (task/issue specification).
+ * - Keeps the most recent 2 tool turns in full detail.
+ * - Replaces older bulky ToolMessage contents (>240 chars) with a compact 1-line stub.
+ * - Drops oldest intermediate turns if total estimated input tokens exceed budget.
+ */
+const compactMessages = (systemPrompt, messages, maxTokens = MAX_INPUT_TOKEN_BUDGET) => {
+  const turns = groupMessageTurns(messages);
+  if (turns.length === 0) return [systemPrompt];
+
+  const keepFullFromTurn = Math.max(1, turns.length - 2);
+
+  const compactedTurns = turns.map((group, turnIdx) => {
+    if (turnIdx >= keepFullFromTurn || turnIdx === 0) {
+      return group;
+    }
+
+    return group.map((msg) => {
+      const type = getMessageType(msg);
+      if (type === "tool") {
+        const text = extractTextContent(msg.content);
+        if (text.length > 240) {
+          const firstLine = text.split("\n")[0].slice(0, 120);
+          return new ToolMessage({
+            tool_call_id: msg.tool_call_id,
+            name: msg.name,
+            content: `[Earlier ${msg.name || "tool"} output compacted (${text.length} chars): ${firstLine} — re-run tool if needed]`,
+          });
+        }
+      }
+      if (type === "ai" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        // Trim giant write_file/edit_file payloads from older turns so they aren't resent repeatedly
+        const hasHugeArgs = msg.tool_calls.some((tc) => {
+          try {
+            return JSON.stringify(tc.args || {}).length > 600;
+          } catch {
+            return false;
+          }
+        });
+        if (hasHugeArgs) {
+          const compactCalls = msg.tool_calls.map((tc) => {
+            if (tc.name === "write_file" && tc.args?.content && tc.args.content.length > 200) {
+              return {
+                ...tc,
+                args: { path: tc.args.path, reason: tc.args.reason || "", content: "[omitted from history]" },
+              };
+            }
+            if (tc.name === "edit_file" && tc.args) {
+              return {
+                ...tc,
+                args: {
+                  path: tc.args.path,
+                  reason: tc.args.reason || "",
+                  oldText: String(tc.args.oldText || "").slice(0, 120),
+                  newText: String(tc.args.newText || "").slice(0, 120),
+                },
+              };
+            }
+            return tc;
+          });
+          return new AIMessage({
+            content: extractTextContent(msg.content).slice(0, 300),
+            tool_calls: compactCalls,
+          });
+        }
+      }
+      return msg;
+    });
+  });
+
+  // Always retain turn 0 (initial HumanMessage) + latest turns within token budget
+  const systemTokens = estimateMessageTokens(systemPrompt) + 450; // include tool schema overhead
+  const firstTurn = compactedTurns[0];
+  const firstTurnTokens = firstTurn.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+
+  let usedTokens = systemTokens + firstTurnTokens;
+  const selectedTail = [];
+
+  for (let idx = compactedTurns.length - 1; idx >= 1; idx--) {
+    const group = compactedTurns[idx];
+    const groupTokens = group.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+    // Always keep at least the very latest turn even if tight
+    if (selectedTail.length === 0 || usedTokens + groupTokens <= maxTokens) {
+      selectedTail.unshift(group);
+      usedTokens += groupTokens;
+    } else {
+      break;
+    }
+  }
+
+  return [systemPrompt, ...firstTurn, ...selectedTail.flat()];
+};
+
+/**
+ * Multi-model Groq pool with per-model cooldown tracking and instant failover.
+ * Because each Groq model has its own independent TPM bucket, rotating on 429
+ * triples effective throughput (e.g. 3 x 8,000 = 24,000 TPM) with zero wait!
+ */
+const createGroqModelPool = ({
+  models = getModelChain(),
+  temperature = 0.2,
+  maxTokens = MAX_COMPLETION_TOKENS,
+  modelFactory,
+} = {}) => {
+  const state = new Map();
+  for (const m of models) {
+    state.set(m, { cooldownUntil: 0, recentUsage: [] });
+  }
+  let currentIndex = 0;
+
+  const recordUsage = (modelName, tokens) => {
+    const entry = state.get(modelName);
+    if (!entry) return;
+    const now = Date.now();
+    entry.recentUsage = entry.recentUsage.filter((u) => now - u.ts < 60000);
+    entry.recentUsage.push({ ts: now, tokens });
+  };
+
+  const getRecentTokens = (modelName) => {
+    const entry = state.get(modelName);
+    if (!entry) return 0;
+    const now = Date.now();
+    entry.recentUsage = entry.recentUsage.filter((u) => now - u.ts < 60000);
+    return entry.recentUsage.reduce((sum, u) => sum + u.tokens, 0);
+  };
+
+  const pickBestModel = (estimatedInputTokens) => {
+    const now = Date.now();
+    // 1. Prefer a non-cooling model whose rolling 60s usage has headroom
+    for (let offset = 0; offset < models.length; offset++) {
+      const idx = (currentIndex + offset) % models.length;
+      const name = models[idx];
+      const info = state.get(name);
+      if (info.cooldownUntil <= now && getRecentTokens(name) + estimatedInputTokens < 7200) {
+        currentIndex = idx;
+        return { modelName: name, waitMs: 0 };
+      }
+    }
+    // 2. Otherwise pick any non-cooling model with the lowest recent usage
+    let bestReady = null;
+    for (let idx = 0; idx < models.length; idx++) {
+      const name = models[idx];
+      const info = state.get(name);
+      if (info.cooldownUntil <= now) {
+        const used = getRecentTokens(name);
+        if (!bestReady || used < bestReady.used) {
+          bestReady = { idx, modelName: name, used };
+        }
+      }
+    }
+    if (bestReady) {
+      currentIndex = bestReady.idx;
+      return { modelName: bestReady.modelName, waitMs: 0 };
+    }
+    // 3. All models cooling down — wait for the earliest one
+    let soonest = { idx: 0, modelName: models[0], until: Infinity };
+    for (let idx = 0; idx < models.length; idx++) {
+      const name = models[idx];
+      const until = state.get(name).cooldownUntil;
+      if (until < soonest.until) {
+        soonest = { idx, modelName: name, until };
+      }
+    }
+    currentIndex = soonest.idx;
+    return { modelName: soonest.modelName, waitMs: Math.max(1000, soonest.until - now) };
+  };
+
+  const invoke = async ({ messages, tools = [], log }) => {
+    const estTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+    const maxAttempts = Math.max(models.length * 2, 4);
+
+    let lastErr;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const { modelName, waitMs } = pickBestModel(estTokens);
+      if (waitMs > 0) {
+        const cappedWait = Math.min(waitMs, 35000);
+        if (log) {
+          await log(
+            `All Groq model buckets busy — pausing ${Math.round(cappedWait / 1000)}s before retrying ${modelName}...`,
+            "warning"
+          );
+        }
+        await new Promise((r) => setTimeout(r, cappedWait));
+      }
+
+      const client = modelFactory
+        ? modelFactory(modelName, tools)
+        : (() => {
+            const base = new ChatGroq({
+              model: modelName,
+              temperature,
+              maxTokens,
+            });
+            return tools.length > 0 ? base.bindTools(tools) : base;
+          })();
+
+      try {
+        const response = await client.invoke(messages);
+        const outTokens = estimateMessageTokens(response);
+        recordUsage(modelName, estTokens + outTokens);
+        return response;
+      } catch (err) {
+        lastErr = err;
+        const msg = err?.message || "";
+        const status = err?.status || err?.response?.status;
+        const isRateLimit =
+          status === 429 ||
+          status === 413 ||
+          msg.includes("429") ||
+          msg.includes("rate_limit_exceeded") ||
+          msg.includes("tokens per minute") ||
+          msg.includes("Request too large");
+        const isTransient = status === 503 || status === 502 || msg.includes("overloaded");
+
+        if ((isRateLimit || isTransient) && attempt < maxAttempts - 1) {
+          const match = msg.match(/try again in ([\d.]+)s/i);
+          const cooldownSec = match ? Math.ceil(parseFloat(match[1])) + 2 : 20;
+          state.get(modelName).cooldownUntil = Date.now() + Math.min(cooldownSec, 45) * 1000;
+          // Rotate index to next model
+          currentIndex = (currentIndex + 1) % models.length;
+          const nextCandidate = models[currentIndex];
+          if (log) {
+            await log(
+              nextCandidate !== modelName
+                ? `Groq limit on ${modelName} — switching immediately to fallback model ${nextCandidate}`
+                : `Groq rate limit hit on ${modelName} — cooling down ${cooldownSec}s...`,
+              "warning"
+            );
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr || new Error("All Groq models failed after retries.");
+  };
+
+  return { invoke, models };
+};
+
+/**
+ * Resolve a file path safely relative to REPO_DIR.
+ */
+const resolveRepoPath = (inputPath) => {
+  if (!inputPath || inputPath === "." || inputPath === "./") return REPO_DIR;
+  if (inputPath.startsWith(REPO_DIR)) return inputPath;
+  if (inputPath.startsWith("/")) return inputPath;
+  return `${REPO_DIR}/${inputPath.replace(/^\.\//, "")}`;
+};
+
+/**
+ * Create surgical, token-efficient codebase inspection tools (shared by solver & auditor).
+ */
+const createReadTools = () => {
+  const listDirTool = new DynamicStructuredTool({
+    name: "list_directory",
+    description: "List files and folders in a directory (excluding node_modules and .git)",
+    schema: z.object({
+      path: z.string().default(REPO_DIR).describe("Directory path relative to repo root or absolute"),
+    }),
+    func: async ({ path }, config) => {
+      const sandbox = config.configurable.sandbox;
+      const target = resolveRepoPath(path);
+      const result = await runSandboxCommand(
+        sandbox,
+        `find "${target}" -maxdepth 2 -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' | sed 's|^${REPO_DIR}/||' | head -n 80`
+      );
+      const out = (result.stdout || result.stderr || "(empty directory)").trim();
+      return out.slice(0, 1800);
+    },
+  });
+
+  const searchCodeTool = new DynamicStructuredTool({
+    name: "search_code",
+    description:
+      "Search for a keyword, function name, error message, or regex across the codebase. Always use this BEFORE read_file to locate exact files and line numbers with minimal tokens.",
+    schema: z.object({
+      pattern: z.string().describe("Text or regex pattern to search for"),
+      path: z.string().optional().describe("Optional subdirectory or file to narrow search"),
+    }),
+    func: async ({ pattern, path }, config) => {
+      const sandbox = config.configurable.sandbox;
+      const target = resolveRepoPath(path || REPO_DIR);
+      const safePattern = pattern.replace(/'/g, "'\\''");
+      const cmd = `grep -rn -I --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' -E '${safePattern}' "${target}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 30`;
+      const result = await runSandboxCommand(sandbox, cmd);
+      const out = (result.stdout || "").trim();
+      if (!out) return `No matches found for "${pattern}" in ${path || "."}`;
+      return out.slice(0, 2200);
+    },
+  });
+
+  const readFileTool = new DynamicStructuredTool({
+    name: "read_file",
+    description:
+      "Read a numbered line range of a file (max 140 lines per call). Prefer reading only the relevant line range found by search_code instead of dumping whole files.",
+    schema: z.object({
+      path: z.string().describe("File path relative to repo root or absolute"),
+      startLine: z.number().int().min(1).default(1).describe("1-indexed start line"),
+      endLine: z.number().int().min(1).default(120).describe("1-indexed end line (max 140 lines per call)"),
+    }),
+    func: async ({ path, startLine = 1, endLine = 120 }, config) => {
+      const sandbox = config.configurable.sandbox;
+      const target = resolveRepoPath(path);
+      const start = Math.max(1, startLine);
+      const end = Math.min(start + 139, Math.max(start, endLine));
+      const countRes = await runSandboxCommand(sandbox, `wc -l < "${target}" 2>/dev/null || echo 0`);
+      const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
+      const result = await runSandboxCommand(sandbox, `nl -ba "${target}" | sed -n '${start},${end}p'`);
+      const out = (result.stdout || result.stderr || "(empty file)").trim();
+      const header = `File: ${target.replace(`${REPO_DIR}/`, "")} (lines ${start}-${Math.min(end, totalLines || end)} of ${totalLines || "?"})`;
+      return `${header}\n${out}`.slice(0, 3600);
+    },
+  });
+
+  const runCommandTool = new DynamicStructuredTool({
+    name: "run_command",
+    description: `Run a focused shell command inside ${REPO_DIR} (e.g., targeted single-file test, linter, git diff)`,
+    schema: z.object({ command: z.string() }),
+    func: async ({ command }, config) => {
+      const sandbox = config.configurable.sandbox;
+      const result = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${command}`);
+      const output = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
+      // Keep the tail of command output since errors/test summaries appear at the end
+      if (output.length > 2200) {
+        return `...[truncated ${output.length - 2200} chars]...\n${output.slice(-2200)}`;
+      }
+      return output || `Command exited with code ${result.exitCode}`;
+    },
+  });
+
+  return [searchCodeTool, listDirTool, readFileTool, runCommandTool];
 };
 
 // Define the State for our AI Agent
@@ -199,74 +593,83 @@ const agentState = {
   },
 };
 
-const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog, onAttempt }) => {
+const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog, onAttempt, verifyFn }) => {
   const isOssIssueMode = Boolean(issueContext);
+  const modelPool = createGroqModelPool({ temperature: 0.2, maxTokens: MAX_COMPLETION_TOKENS });
 
   const log = async (msg, level = "info") => {
     console.log(`[AIAgent] ${msg}`);
     if (onLog) await onLog(msg, level);
   };
 
-  // 1. Define Tools
-  const readDirTool = new DynamicStructuredTool({
-    name: "list_directory",
-    description: "List files in a directory to explore the codebase",
-    schema: z.object({ path: z.string().default(REPO_DIR) }),
-    func: async ({ path }, config) => {
-      const sandbox = config.configurable.sandbox;
-      const result = await runSandboxCommand(sandbox, `ls -la "${path}"`);
-      const out = result.stdout || result.stderr || "(empty directory)";
-      return out.slice(0, 3000);
-    },
-  });
+  // 1. Define Surgical Tools
+  const readTools = createReadTools();
 
-  const readFileTool = new DynamicStructuredTool({
-    name: "read_file",
-    description: "Read the contents of a file to understand the code",
-    schema: z.object({ path: z.string() }),
-    func: async ({ path }, config) => {
+  const editFileTool = new DynamicStructuredTool({
+    name: "edit_file",
+    description:
+      "Make a targeted search-and-replace edit to an existing file (PREFERRED over write_file — saves tokens and preserves untouched lines). oldText must match the existing file exactly.",
+    schema: z.object({
+      path: z.string().describe("File path relative to repo root or absolute"),
+      oldText: z.string().describe("Exact snippet currently in the file to replace"),
+      newText: z.string().describe("Replacement code snippet"),
+      reason: z.string().optional().describe("Short explanation of why this edit was made"),
+    }),
+    func: async ({ path, oldText, newText, reason }, config) => {
       const sandbox = config.configurable.sandbox;
-      const result = await runSandboxCommand(sandbox, `cat "${path}"`);
-      const out = result.stdout || result.stderr || "(empty file)";
-      return out.slice(0, 6000);
+      const target = resolveRepoPath(path);
+      const readRes = await runSandboxCommand(sandbox, `cat "${target}"`);
+      if (readRes.exitCode !== 0) {
+        return `Error: Could not read ${target}: ${readRes.stderr || "file not found"}`;
+      }
+      const existing = readRes.stdout || "";
+      const occurrences = existing.split(oldText).length - 1;
+      if (occurrences === 0) {
+        return `Error: oldText was not found in ${target}. Call read_file around the target lines and copy oldText verbatim.`;
+      }
+      if (occurrences > 1) {
+        return `Error: oldText matched ${occurrences} places in ${target}. Include 2-3 surrounding lines so the match is unique.`;
+      }
+      const updated = existing.replace(oldText, () => newText);
+      await sandbox.files.write(target, updated);
+      const relPath = target.replace(`${REPO_DIR}/`, "");
+      if (config.configurable.modifiedFiles) {
+        config.configurable.modifiedFiles.set(relPath, reason || "AI code fix");
+      }
+      if (config.configurable.allModifiedFiles) {
+        config.configurable.allModifiedFiles.set(relPath, reason || "AI code fix");
+      }
+      await log(`Patched file: ${relPath}${reason ? ` (${reason})` : ""}`, "info");
+      return `Successfully patched ${relPath}`;
     },
   });
 
   const writeFileTool = new DynamicStructuredTool({
     name: "write_file",
-    description: "Overwrites a file with new code to fix a bug or implement an issue fix",
+    description:
+      "Create a brand-new file or overwrite a very small file (<80 lines). For editing existing files, ALWAYS prefer edit_file.",
     schema: z.object({
       path: z.string(),
       content: z.string(),
-      reason: z.string().optional().describe("Short explanation of why this file was changed"),
+      reason: z.string().optional().describe("Short explanation of why this file was created/updated"),
     }),
     func: async ({ path, content, reason }, config) => {
       const sandbox = config.configurable.sandbox;
-      await sandbox.files.write(path, content);
+      const target = resolveRepoPath(path);
+      await sandbox.files.write(target, content);
+      const relPath = target.replace(`${REPO_DIR}/`, "");
       if (config.configurable.modifiedFiles) {
-        config.configurable.modifiedFiles.set(path, reason || "AI code fix");
+        config.configurable.modifiedFiles.set(relPath, reason || "AI code fix");
       }
       if (config.configurable.allModifiedFiles) {
-        config.configurable.allModifiedFiles.set(path, reason || "AI code fix");
+        config.configurable.allModifiedFiles.set(relPath, reason || "AI code fix");
       }
-      await log(`Modified file: ${path}${reason ? ` (${reason})` : ""}`, "info");
-      return `Successfully wrote to ${path}`;
+      await log(`Wrote file: ${relPath}${reason ? ` (${reason})` : ""}`, "info");
+      return `Successfully wrote to ${relPath}`;
     },
   });
 
-  const runCommandTool = new DynamicStructuredTool({
-    name: "run_command",
-    description: `Run a shell command inside ${REPO_DIR} (e.g., grep, find, targeted test, linter, or git diff)`,
-    schema: z.object({ command: z.string() }),
-    func: async ({ command }, config) => {
-      const sandbox = config.configurable.sandbox;
-      const result = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${command}`);
-      const output = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
-      return output.slice(0, 4000) || `Command exited with code ${result.exitCode}`;
-    },
-  });
-
-  const tools = [readDirTool, readFileTool, writeFileTool, runCommandTool];
+  const tools = [...readTools, editFileTool, writeFileTool];
   const toolNode = new ToolNode(tools);
 
   // 2. Define Developer Node (The AI)
@@ -278,42 +681,31 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog,
       "info"
     );
 
-    const model = new ChatGroq({
-      model: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
-      temperature: 0.2,
-    }).bindTools(tools);
-
     const systemPrompt = isOssIssueMode
       ? new SystemMessage(
-          `You are an expert Open-Source Software Engineer working inside ${REPO_DIR}.
-Your goal is to accurately solve the following GitHub issue on ${issueContext.upstreamFullName || "this repository"}:
+          `You are a senior Open-Source Software Engineer inside ${REPO_DIR}.
+Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on ${issueContext.upstreamFullName || "this repository"}:
+Title: ${issueContext.issueTitle || "User-supplied issue"}
 
-Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: ${issueContext.issueTitle || "User-supplied issue"}
-Description:
-${(issueContext.issueBody || "No additional description provided.").slice(0, 3500)}
-
-Instructions:
-1. Use list_directory, read_file, and run_command (e.g. grep/find) to inspect the codebase and locate the exact root cause.
-2. Implement a clean, minimal, idiomatic fix using write_file. Add or update unit tests if the repo has tests.
-3. Do NOT leave the repository unchanged — you must actually apply the fix with write_file before stopping.
-4. When your fix is ready, stop calling tools and provide a clear summary with these exact headings:
+Workflow rules (follow strictly for speed and accuracy):
+1. Use search_code FIRST to find relevant files and line numbers. Do NOT read entire large files — pass startLine/endLine to read_file.
+2. Use edit_file (exact search-and-replace) for existing files instead of rewriting whole files.
+3. Make minimal, idiomatic changes and actually apply them before stopping.
+4. When done, stop calling tools and respond with:
    **What the Issue Was:** ...
    **Root Cause:** ...
-   **How It Was Solved:** ...
-
-Latest test / build output:
-${state.testLogs.slice(-2000)}`
+   **How It Was Solved:** ...`
         )
       : new SystemMessage(
-          `You are an expert DevOps AI. The tests in ${REPO_DIR} are failing.
-Read the test logs carefully.
-Use your tools (list_directory, read_file, write_file, run_command) to explore the codebase, read files, and write minimal, accurate fixes.
-When you believe the issue is fixed, stop calling tools so the test suite can run and verify.
-Current Test Logs:\n${state.testLogs.slice(-2000)}`
+          `You are an expert DevOps AI fixing failing checks in ${REPO_DIR}.
+Workflow rules:
+1. Use search_code and targeted line-range read_file to inspect only the failing code.
+2. Use edit_file for surgical fixes instead of rewriting whole files.
+3. When fixed, stop calling tools so verification runs.`
         );
 
-    const recentMessages = state.messages.length > 10 ? state.messages.slice(-10) : state.messages;
-    const response = await invokeModelWithRetry(model, [systemPrompt, ...recentMessages], log);
+    const compacted = compactMessages(systemPrompt, state.messages, MAX_INPUT_TOKEN_BUDGET);
+    const response = await modelPool.invoke({ messages: compacted, tools, log });
 
     return { messages: [response] };
   };
@@ -321,27 +713,39 @@ Current Test Logs:\n${state.testLogs.slice(-2000)}`
   // 3. Define Tester Node
   const testerNode = async (state, config) => {
     const attemptNumber = state.attempts + 1;
-    await log(`Running verification suite (${testCommand}) — Attempt ${attemptNumber}...`, "info");
     const sandbox = state.sandbox;
+    const modifiedList = config?.configurable?.allModifiedFiles
+      ? Array.from(config.configurable.allModifiedFiles.keys())
+      : [];
 
     const startTime = Date.now();
-    const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCommand}`);
-    const durationMs = Date.now() - startTime;
+    let execution;
+    let effectiveCmd = testCommand;
 
+    if (verifyFn) {
+      const verifyResult = await verifyFn(sandbox, modifiedList, log);
+      execution = verifyResult.execution;
+      effectiveCmd = verifyResult.command || testCommand;
+    } else {
+      await log(`Running verification suite (${testCommand}) — Attempt ${attemptNumber}...`, "info");
+      execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCommand}`);
+    }
+
+    const durationMs = Date.now() - startTime;
     const logs = `${execution.stdout || ""}\n${execution.stderr || ""}`.trim();
     const testsPassed = execution.exitCode === 0;
-    const totalModifiedCount = config?.configurable?.allModifiedFiles?.size || 0;
+    const totalModifiedCount = modifiedList.length;
     const passed = isOssIssueMode ? testsPassed && totalModifiedCount > 0 : testsPassed;
     const counts = parseTestCounts(logs, testsPassed);
 
     if (isOssIssueMode && testsPassed && totalModifiedCount === 0) {
       await log(
-        `Verification attempt #${attemptNumber}: Tests pass, but no files were modified yet — prompting agent to implement the issue fix.`,
+        `Verification attempt #${attemptNumber}: Checks pass, but no files were modified yet — prompting agent to implement the issue fix.`,
         "warning"
       );
     } else {
       await log(
-        `Test run #${attemptNumber} ${passed ? "PASSED" : "FAILED"} (${counts.passedTests}/${counts.totalTests} passed, ${durationMs}ms)`,
+        `Verification #${attemptNumber} (${effectiveCmd}) ${passed ? "PASSED" : "FAILED"} (${counts.passedTests}/${counts.totalTests} passed, ${durationMs}ms)`,
         passed ? "success" : "warning"
       );
     }
@@ -368,8 +772,8 @@ Current Test Logs:\n${state.testLogs.slice(-2000)}`
 
     const feedbackMsg =
       isOssIssueMode && testsPassed && totalModifiedCount === 0
-        ? "You have not modified any files yet. Please use write_file to implement the fix for the GitHub issue before stopping."
-        : `Tests failed (Attempt ${attemptNumber}). Logs:\n${logs.slice(-2000)}`;
+        ? "No files have been modified yet. Use search_code, read_file, and edit_file to implement the fix for the issue before stopping."
+        : `Verification failed (Attempt ${attemptNumber}, cmd: ${effectiveCmd}). Tail of logs:\n${logs.slice(-1400)}`;
 
     return {
       testLogs: logs,
@@ -412,7 +816,7 @@ Current Test Logs:\n${state.testLogs.slice(-2000)}`
  * Supports both CI test-fix mode and Open-Source issue solving mode.
  */
 const runAgent = async (sandbox, options = {}) => {
-  const { testCommand = "npm test", initialLogs = "", issueContext = null, onLog, onAttempt } = options;
+  const { testCommand = "npm test", initialLogs = "", issueContext = null, onLog, onAttempt, verifyFn } = options;
   const startWithDeveloper = Boolean(initialLogs || issueContext);
   const modifiedFiles = new Map();
   const allModifiedFiles = new Map();
@@ -430,13 +834,14 @@ const runAgent = async (sandbox, options = {}) => {
     issueContext,
     onLog,
     onAttempt: wrappedOnAttempt,
+    verifyFn,
   });
 
   const initialHumanMessage = issueContext
     ? new HumanMessage(
-        `Please solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n\nDescription:\n${(issueContext.issueBody || "").slice(0, 3000)}\n\nBaseline test output:\n${initialLogs.slice(-1200)}`
+        `Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n\nDescription:\n${(issueContext.issueBody || "").slice(0, 2200)}\n\nBaseline status:\n${initialLogs.slice(-900)}`
       )
-    : new HumanMessage(`Initial tests failed. Logs:\n${initialLogs.slice(-2000)}`);
+    : new HumanMessage(`Initial tests failed. Tail of logs:\n${initialLogs.slice(-1600)}`);
 
   const initialState = {
     sandbox,
@@ -459,7 +864,7 @@ const runAgent = async (sandbox, options = {}) => {
   const msgs = finalState.messages || [];
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
-    if (m?._getType?.() === "ai" && (!m.tool_calls || m.tool_calls.length === 0)) {
+    if (getMessageType(m) === "ai" && (!m.tool_calls || m.tool_calls.length === 0)) {
       const text = extractTextContent(m.content).trim();
       if (text) {
         issueSummary = text;
@@ -486,47 +891,14 @@ const runAgent = async (sandbox, options = {}) => {
  */
 const runIssueFinderAgent = async (sandbox, options = {}) => {
   const { repoFullName = "", upstreamFullName = "", auditFocus = "", initialLogs = "", onLog } = options;
+  const modelPool = createGroqModelPool({ temperature: 0.15, maxTokens: MAX_COMPLETION_TOKENS });
 
   const log = async (msg, level = "info") => {
     console.log(`[IssueFinder] ${msg}`);
     if (onLog) await onLog(msg, level);
   };
 
-  const readDirTool = new DynamicStructuredTool({
-    name: "list_directory",
-    description: "List files in a directory to explore the codebase",
-    schema: z.object({ path: z.string().default(REPO_DIR) }),
-    func: async ({ path }, config) => {
-      const sb = config.configurable.sandbox;
-      const result = await runSandboxCommand(sb, `ls -la "${path}"`);
-      return (result.stdout || result.stderr || "(empty directory)").slice(0, 3000);
-    },
-  });
-
-  const readFileTool = new DynamicStructuredTool({
-    name: "read_file",
-    description: "Read the contents of a file to inspect code for real bugs or vulnerabilities",
-    schema: z.object({ path: z.string() }),
-    func: async ({ path }, config) => {
-      const sb = config.configurable.sandbox;
-      const result = await runSandboxCommand(sb, `cat -n "${path}"`);
-      return (result.stdout || result.stderr || "(empty file)").slice(0, 6000);
-    },
-  });
-
-  const runCommandTool = new DynamicStructuredTool({
-    name: "run_command",
-    description: `Run a read-only inspection command inside ${REPO_DIR} (e.g., find, grep, git status)`,
-    schema: z.object({ command: z.string() }),
-    func: async ({ command }, config) => {
-      const sb = config.configurable.sandbox;
-      const result = await runSandboxCommand(sb, `cd ${REPO_DIR} && ${command}`);
-      const output = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
-      return output.slice(0, 4000) || `Command exited with code ${result.exitCode}`;
-    },
-  });
-
-  const tools = [readDirTool, readFileTool, runCommandTool];
+  const tools = createReadTools();
   const toolNode = new ToolNode(tools);
 
   const finderState = {
@@ -544,41 +916,32 @@ const runIssueFinderAgent = async (sandbox, options = {}) => {
     const step = state.steps + 1;
     await log(`Codebase auditor inspecting repository (step ${step})...`, "info");
 
-    const model = new ChatGroq({
-      model: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
-      temperature: 0.15,
-    }).bindTools(step >= 10 ? [] : tools);
-
     const systemPrompt = new SystemMessage(
       `You are a senior open-source security & reliability auditor inspecting ${upstreamFullName || repoFullName} in ${REPO_DIR}.
-Your job is to discover 1 to 3 REAL, concrete, verifiable issues worth raising on GitHub (bugs, crashes, edge cases, security flaws, broken error handling, or failing tests).
-
-Focus area requested by user: ${auditFocus || "General bugs, edge cases, reliability, and security"}
+Discover 1 to 3 REAL, verifiable issues worth raising on GitHub (bugs, crashes, edge cases, security flaws, or broken error handling).
+Focus: ${auditFocus || "General bugs, edge cases, reliability, and security"}
 
 Rules:
-- ALWAYS inspect actual source files with list_directory, read_file, or run_command before reporting anything. Never hallucinate file paths or line numbers.
-- Only report genuine, high-signal issues that maintainers would appreciate — skip trivial nitpicks or formatting preferences.
-- Once you have inspected the key files (usually 3–7 tool calls), STOP calling tools and output ONLY a valid JSON array (no extra prose) matching this exact schema:
+- Use list_directory and search_code first, then read_file with startLine/endLine on specific suspicious code. Never guess file paths.
+- After 3-6 focused tool calls, STOP calling tools and output ONLY a valid JSON array:
 [
   {
-    "title": "Short, clear GitHub issue title",
+    "title": "Concise GitHub issue title",
     "severity": "high" | "medium" | "low",
     "category": "bug" | "security" | "edge-case" | "performance" | "reliability",
     "files": ["relative/path/to/file.js"],
-    "summary": "Clear explanation of what the issue is and why it occurs",
-    "reproduction": "Concrete steps or code snippet showing the bug",
-    "suggestedFix": "Clear recommended fix",
-    "body": "Well-structured GitHub Markdown issue body with Summary, Affected Code, Impact/Reproduction, and Suggested Fix",
+    "summary": "Clear explanation of the bug and why it happens",
+    "reproduction": "Concrete steps or code path triggering it",
+    "suggestedFix": "Recommended fix",
+    "body": "GitHub Markdown issue body with Summary, Affected Code, Reproduction, and Suggested Fix",
     "labels": ["bug"]
   }
-]
-
-Baseline check output:
-${initialLogs.slice(-1500)}`
+]`
     );
 
-    const recentMessages = state.messages.length > 12 ? state.messages.slice(-12) : state.messages;
-    const response = await invokeModelWithRetry(model, [systemPrompt, ...recentMessages], log);
+    const activeTools = step >= 8 ? [] : tools;
+    const compacted = compactMessages(systemPrompt, state.messages, MAX_INPUT_TOKEN_BUDGET);
+    const response = await modelPool.invoke({ messages: compacted, tools: activeTools, log });
 
     return {
       messages: [response],
@@ -588,7 +951,7 @@ ${initialLogs.slice(-1500)}`
 
   const shouldContinue = (state) => {
     const lastMessage = state.messages[state.messages.length - 1];
-    if (lastMessage && lastMessage.tool_calls && lastMessage.tool_calls.length > 0 && state.steps < 12) {
+    if (lastMessage && lastMessage.tool_calls && lastMessage.tool_calls.length > 0 && state.steps < 10) {
       return "tools";
     }
     return END;
@@ -606,12 +969,12 @@ ${initialLogs.slice(-1500)}`
     {
       messages: [
         new HumanMessage(
-          `Audit ${upstreamFullName || repoFullName} in ${REPO_DIR} and find concrete, verified issues to report. Focus: ${auditFocus || "All bugs, edge cases, and security"}.`
+          `Audit ${upstreamFullName || repoFullName} in ${REPO_DIR} and find concrete, verified issues to report. Focus: ${auditFocus || "All bugs, edge cases, and security"}.\n\nBaseline output:\n${initialLogs.slice(-900)}`
         ),
       ],
     },
     {
-      recursionLimit: 40,
+      recursionLimit: 35,
       configurable: { sandbox },
     }
   );
@@ -645,6 +1008,11 @@ module.exports = {
   runIssueFinderAgent,
   parseTestCounts,
   parseDiscoveredIssues,
+  compactMessages,
+  createGroqModelPool,
+  getModelChain,
+  estimateTokens,
   runSandboxCommand,
   REPO_DIR,
+  DEFAULT_GROQ_MODELS,
 };
