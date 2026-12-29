@@ -9,28 +9,30 @@ const { HumanMessage, SystemMessage, ToolMessage, AIMessage } = require("@langch
 const MAX_ATTEMPTS = 5;
 const REPO_DIR = "/home/user/repo";
 
-// Verified active Gemini models (1M context window, high TPM, native tool calling)
-// Flash-lite is placed right after 3.5-flash so 503 demand spikes jump immediately to the fastest model
+// Verified active Gemini models ordered by coding/tool-use intelligence & live availability
+// 3.1-pro-preview-customtools is built specifically for multi-step coding agents; 3.6/3.7-flash give fast high-reasoning fallback
 const DEFAULT_GEMINI_MODELS = [
+  "gemini-3.1-pro-preview-customtools",
+  "gemini-3.6-flash",
+  "gemini-3.7-flash",
   "gemini-3.5-flash",
-  "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
-  "gemini-flash-latest",
+  "gemini-3.5-flash-lite",
 ];
 
-// Verified active Groq tool-calling models (each has its own independent 8k TPM bucket)
+// Verified active Groq tool-calling models (emergency fallback if all Gemini models fail)
 const DEFAULT_GROQ_MODELS = [
   "openai/gpt-oss-20b",
   "openai/gpt-oss-120b",
   "qwen/qwen3.8-27b",
 ];
 
-// Provider-specific token budgets: rich context for Gemini, tight budget for Groq 8k TPM
-const GEMINI_INPUT_TOKEN_BUDGET = 12000;
+// Provider-specific token budgets: generous 28k context for Gemini (1M window), tight 2.4k for Groq 8k TPM
+const GEMINI_INPUT_TOKEN_BUDGET = 28000;
 const GEMINI_COMPLETION_TOKENS = 4096;
 const MAX_INPUT_TOKEN_BUDGET = 2400;
 const MAX_COMPLETION_TOKENS = 1536;
-const MAX_TOOL_STEPS_PER_ATTEMPT = 12;
+const MAX_TOOL_STEPS_PER_ATTEMPT = 16;
 
 const getReasoningEffortForModel = (modelName) => {
   if (modelName.startsWith("openai/gpt-oss")) return "low";
@@ -228,14 +230,14 @@ const createGeminiClient = ({
         generationConfig: {
           temperature,
           maxOutputTokens,
-          thinkingConfig: { thinkingLevel: "LOW" },
+          thinkingConfig: { thinkingLevel: "MEDIUM" },
         },
       };
 
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       let res;
       try {
-        res = await axios.post(url, body, { timeout: 90000 });
+        res = await axios.post(url, body, { timeout: 45000 });
       } catch (e) {
         const status = e.response?.status;
         const dataStr = e.response?.data ? JSON.stringify(e.response.data) : e.message;
@@ -507,7 +509,7 @@ const compactMessages = (systemPrompt, messages, maxTokens = MAX_INPUT_TOKEN_BUD
   const turns = groupMessageTurns(messages);
   if (turns.length === 0) return [systemPrompt];
 
-  const fullWindow = maxTokens >= 8000 ? 4 : 2;
+  const fullWindow = maxTokens >= 20000 ? 8 : maxTokens >= 8000 ? 4 : 2;
   const keepFullFromTurn = Math.max(1, turns.length - fullWindow);
 
   const compactedTurns = turns.map((group, turnIdx) => {
@@ -845,19 +847,64 @@ const resolveRepoPath = (inputPath) => {
 };
 
 /**
- * Create surgical, token-efficient codebase inspection tools (shared by solver & auditor).
- * Uses larger read windows when Gemini (1M context) is primary, and tight caps on Groq-only.
+ * Build a fast, compact top-level directory map (0 LLM calls, <150ms) so the agent
+ * immediately knows the monorepo layout (e.g. apps/web, apiserver, packages) on Turn 1.
  */
-const createReadTools = (log, { sandbox: boundSandbox, highContext = false } = {}) => {
+const buildRepoMap = async (sandbox) => {
+  try {
+    const res = await runSandboxCommand(
+      sandbox,
+      `find "${REPO_DIR}" -maxdepth 2 -type d -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' | sed 's|^${REPO_DIR}/||' | grep -v '^${REPO_DIR}$' | sort | head -n 45`
+    );
+    const out = (res.stdout || "").trim();
+    return out ? out.slice(0, 1200) : "";
+  } catch {
+    return "";
+  }
+};
+
+/**
+ * Create surgical, token-efficient codebase inspection tools (shared by solver & auditor).
+ * Includes filename search (`find_files`), per-file-capped grep (`search_code` with -m 3),
+ * duplicate-search prevention, and a shared investigation ledger.
+ */
+const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledger = null } = {}) => {
   const maxListLines = highContext ? 60 : 35;
-  const maxListChars = highContext ? 1600 : 850;
-  const maxSearchMatches = highContext ? 25 : 15;
-  const maxSearchChars = highContext ? 1800 : 950;
-  const maxReadLines = highContext ? 120 : 70;
-  const maxReadChars = highContext ? 3500 : 1650;
-  const maxCmdChars = highContext ? 2000 : 1000;
+  const maxListChars = highContext ? 1800 : 850;
+  const maxFindFiles = highContext ? 40 : 25;
+  const maxSearchMatches = highContext ? 30 : 18;
+  const maxSearchChars = highContext ? 2400 : 1050;
+  const maxReadLines = highContext ? 150 : 70;
+  const maxReadChars = highContext ? 4500 : 1650;
+  const maxCmdChars = highContext ? 2200 : 1000;
 
   const getSandbox = (config) => boundSandbox || config?.configurable?.sandbox;
+
+  const findFilesTool = new DynamicStructuredTool({
+    name: "find_files",
+    description: "Find files by case-insensitive filename substring (best first step in large repos).",
+    schema: z.object({
+      pattern: z.string(),
+      path: z.string().optional(),
+    }),
+    func: async ({ pattern, path }, _runManager, config) => {
+      const sandbox = getSandbox(config);
+      const target = resolveRepoPath(path || REPO_DIR);
+      const relTarget = target.replace(`${REPO_DIR}/`, "") || ".";
+      const queryKey = `find_files("${pattern}"${path ? `, "${path}"` : ""})`;
+      if (ledger?.searches?.has(queryKey)) {
+        return `You already ran ${queryKey} earlier. Pick a file from those results and call read_file, or refine the pattern.`;
+      }
+      if (ledger?.searches) ledger.searches.add(queryKey);
+      if (log) await log(`Tool: ${queryKey}`, "info");
+      const safePattern = pattern.replace(/'/g, "'\\''").replace(/[*?]/g, "");
+      const cmd = `find "${target}" -maxdepth 6 -type f -iname '*${safePattern}*' -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/build*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.map' | sed 's|^${REPO_DIR}/||' | sort | head -n ${maxFindFiles}`;
+      const result = await runSandboxCommand(sandbox, cmd);
+      const out = (result.stdout || "").trim();
+      if (!out) return `No files matching "*${pattern}*" under ${relTarget}`;
+      return out.slice(0, maxListChars);
+    },
+  });
 
   const listDirTool = new DynamicStructuredTool({
     name: "list_directory",
@@ -880,17 +927,25 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false } = {
 
   const searchCodeTool = new DynamicStructuredTool({
     name: "search_code",
-    description: "Grep for a pattern across files; returns file:line matches.",
+    description: "Grep across files (max 3 matches/file so many files appear; set filesOnly=true to list matching files).",
     schema: z.object({
       pattern: z.string(),
       path: z.string().optional(),
+      filesOnly: z.boolean().optional(),
     }),
-    func: async ({ pattern, path }, _runManager, config) => {
+    func: async ({ pattern, path, filesOnly }, _runManager, config) => {
       const sandbox = getSandbox(config);
       const target = resolveRepoPath(path || REPO_DIR);
-      if (log) await log(`Tool: search_code("${pattern}"${path ? `, "${path}"` : ""})`, "info");
+      const queryKey = `search_code("${pattern}"${path ? `, "${path}"` : ""}${filesOnly ? ", filesOnly" : ""})`;
+      if (ledger?.searches?.has(queryKey)) {
+        return `You already ran ${queryKey} earlier. Do NOT repeat identical searches — use find_files, read_file on a candidate file, or edit_file.`;
+      }
+      if (ledger?.searches) ledger.searches.add(queryKey);
+      if (log) await log(`Tool: ${queryKey}`, "info");
       const safePattern = pattern.replace(/'/g, "'\\''");
-      const cmd = `grep -rn -I --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' -E '${safePattern}' "${target}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n ${maxSearchMatches}`;
+      const excludes = `--exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=__pycache__ --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' --exclude='*.min.js' --exclude='*.map' --exclude='*.svg' --exclude='*.snap'`;
+      const grepFlags = filesOnly ? `-rl -I` : `-rn -I -m 3`;
+      const cmd = `grep ${grepFlags} ${excludes} -E '${safePattern}' "${target}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n ${maxSearchMatches}`;
       const result = await runSandboxCommand(sandbox, cmd);
       const out = (result.stdout || "").trim();
       if (!out) return `No matches for "${pattern}"`;
@@ -912,6 +967,7 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false } = {
       const start = Math.max(1, startLine);
       const end = Math.min(start + (maxReadLines - 1), Math.max(start, endLine));
       const rel = target.replace(`${REPO_DIR}/`, "");
+      if (ledger?.reads) ledger.reads.add(`${rel}:${start}-${end}`);
       if (log) await log(`Tool: read_file("${rel}", lines ${start}-${end})`, "info");
       const countRes = await runSandboxCommand(sandbox, `wc -l < "${target}" 2>/dev/null || echo 0`);
       const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
@@ -938,7 +994,7 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false } = {
     },
   });
 
-  return [searchCodeTool, listDirTool, readFileTool, runCommandTool];
+  return [findFilesTool, searchCodeTool, listDirTool, readFileTool, runCommandTool];
 };
 
 // Define the State for our AI Agent
@@ -984,6 +1040,7 @@ const buildAgentGraph = ({
   const modelPool = customModelPool || createModelPool({ temperature: 0.2 });
   const highContext = modelPool.specs?.[0]?.provider === "gemini";
   let loggedPoolInfo = false;
+  const ledger = { searches: new Set(), reads: new Set() };
 
   const log = async (msg, level = "info") => {
     console.log(`[AIAgent] ${msg}`);
@@ -991,7 +1048,7 @@ const buildAgentGraph = ({
   };
 
   // 1. Define Surgical Tools (closed over sandbox directly so LangChain tool arity can never lose it)
-  const readTools = createReadTools(log, { sandbox: boundSandbox, highContext });
+  const readTools = createReadTools(log, { sandbox: boundSandbox, highContext, ledger });
 
   const editFileTool = new DynamicStructuredTool({
     name: "edit_file",
@@ -1093,7 +1150,16 @@ const buildAgentGraph = ({
           ? `\nIMPORTANT: You have used ${stepInAttempt - 1}/${MAX_TOOL_STEPS_PER_ATTEMPT} tool steps and have NOT edited any files yet. Apply your fix right now with edit_file or write_file instead of continuing to browse.`
           : "";
 
-    const readLimitLabel = highContext ? "120" : "70";
+    const readLimitLabel = highContext ? "150" : "70";
+    const ledgerLines = [];
+    if (ledger.reads.size > 0) {
+      ledgerLines.push(`Already read: ${Array.from(ledger.reads).slice(-12).join(", ")}`);
+    }
+    if (ledger.searches.size > 0) {
+      ledgerLines.push(`Already searched (do NOT repeat): ${Array.from(ledger.searches).slice(-12).join(", ")}`);
+    }
+    const ledgerNote = ledgerLines.length > 0 ? `\n\nInvestigation ledger:\n${ledgerLines.join("\n")}` : "";
+
     const systemPrompt = isOssIssueMode
       ? new SystemMessage(
           `You are a senior Open-Source Software Engineer inside ${REPO_DIR}.
@@ -1101,20 +1167,20 @@ Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on
 Title: ${issueContext.issueTitle || "User-supplied issue"}
 
 Workflow rules (follow strictly — max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
-1. Use search_code FIRST to find relevant files and line numbers. Do NOT repeatedly search or re-read files you already saw.
-2. Use read_file with startLine/endLine (max ${readLimitLabel} lines) only on the exact target lines.
-3. Apply your fix quickly using edit_file (exact search-and-replace) once you understand the cause.
+1. Use find_files (by filename) and search_code (with specific symbols or filesOnly=true) to pinpoint the exact UI/store/API files quickly. NEVER repeat searches listed in the ledger.
+2. Once you find a relevant file, immediately call read_file (max ${readLimitLabel} lines) to inspect the actual implementation — do not keep searching blindly.
+3. Trace the full data flow (UI component -> state/store -> API/serializer) before editing, then apply a clean surgical fix with edit_file.
 4. When done, stop calling tools and respond with:
    **What the Issue Was:** ...
    **Root Cause:** ...
-   **How It Was Solved:** ...${budgetNote}`
+   **How It Was Solved:** ...${ledgerNote}${budgetNote}`
         )
       : new SystemMessage(
           `You are an expert DevOps AI fixing failing checks in ${REPO_DIR}.
 Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
-1. Use search_code and targeted line-range read_file to inspect only the failing code.
+1. Use find_files, search_code, and targeted line-range read_file to inspect only the failing code.
 2. Use edit_file for surgical fixes instead of rewriting whole files.
-3. When fixed, stop calling tools so verification runs.${budgetNote}`
+3. When fixed, stop calling tools so verification runs.${ledgerNote}${budgetNote}`
         );
 
     const activeTools = stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT ? [] : tools;
@@ -1264,13 +1330,16 @@ const runAgent = async (sandbox, options = {}) => {
     verifyFn,
   });
 
+  const repoMap = await buildRepoMap(sandbox);
+  const repoMapSection = repoMap ? `\n\nRepository layout (top directories):\n${repoMap}` : "";
+
   const issueBodyCap = hasGeminiKey() ? 2500 : 1000;
   const baselineCap = hasGeminiKey() ? 1000 : 450;
   const initialHumanMessage = issueContext
     ? new HumanMessage(
-        `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, issueBodyCap)}\nBaseline: ${initialLogs.slice(-baselineCap)}`
+        `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, issueBodyCap)}\nBaseline: ${initialLogs.slice(-baselineCap)}${repoMapSection}`
       )
-    : new HumanMessage(`Tests failed:\n${initialLogs.slice(hasGeminiKey() ? -2500 : -1100)}`);
+    : new HumanMessage(`Tests failed:\n${initialLogs.slice(hasGeminiKey() ? -2500 : -1100)}${repoMapSection}`);
 
   const initialState = {
     sandbox,
@@ -1279,7 +1348,7 @@ const runAgent = async (sandbox, options = {}) => {
   };
 
   const finalState = await app.invoke(initialState, {
-    recursionLimit: 80,
+    recursionLimit: 180,
     configurable: { sandbox, modifiedFiles, allModifiedFiles },
   });
 
@@ -1333,7 +1402,8 @@ const runIssueFinderAgent = async (sandbox, options = {}) => {
     "info"
   );
 
-  const tools = createReadTools(log, { sandbox, highContext });
+  const auditLedger = { searches: new Set(), reads: new Set() };
+  const tools = createReadTools(log, { sandbox, highContext, ledger: auditLedger });
   const toolNode = new ToolNode(tools);
 
   const finderState = {

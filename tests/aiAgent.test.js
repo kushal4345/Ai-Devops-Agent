@@ -408,4 +408,71 @@ describe('runAgent end-to-end ToolNode execution', () => {
     expect(logs.some((l) => l.includes('Tool: search_code("updateProject")'))).toBe(true);
     expect(logs.some((l) => l.includes('Patched file: src/task.js'))).toBe(true);
   });
+
+  test('blocks duplicate identical search_code calls and supports find_files', async () => {
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes('-iname')) {
+            return { exitCode: 0, stdout: 'apps/web/components/issue-modal.tsx', stderr: '' };
+          }
+          if (cmd.includes('grep ')) {
+            return { exitCode: 0, stdout: 'apps/web/components/issue-modal.tsx:12:project_id', stderr: '' };
+          }
+          if (cmd.includes('cat ')) {
+            return { exitCode: 0, stdout: 'const x = 1;\n', stderr: '' };
+          }
+          return { exitCode: 0, stdout: 'apps/web', stderr: '' };
+        },
+      },
+      files: { write: async () => {} },
+    };
+
+    let turn = 0;
+    let dupGuardMessage = '';
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-3.1-pro-preview-customtools', provider: 'gemini', model: 'gemini-3.1-pro-preview-customtools', maxInputTokens: 28000 }],
+      primaryBudget: 28000,
+      invoke: async ({ messages }) => {
+        turn++;
+        if (turn === 1) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'f1', name: 'find_files', args: { pattern: 'issue-modal', path: 'apps/web' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 2) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 's1', name: 'search_code', args: { pattern: 'project_id' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 3) {
+          // Repeat exact same search_code call
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 's2', name: 'search_code', args: { pattern: 'project_id' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 4) {
+          dupGuardMessage = String(messages[messages.length - 1].content);
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'apps/web/components/issue-modal.tsx', oldText: 'const x = 1;', newText: 'const x = 2;' }, type: 'tool_call' }],
+          });
+        }
+        return new AIMessage('Fixed.');
+      },
+    };
+
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'git diff --stat',
+      initialLogs: 'Monorepo',
+      modelPool: mockPool,
+      issueContext: { upstreamFullName: 'makeplane/plane', issueNumber: 2733, issueTitle: 'Fix transfer', issueBody: 'Reverts' },
+    });
+
+    expect(res.isFixed).toBe(true);
+    expect(dupGuardMessage).toContain('You already ran search_code("project_id") earlier');
+  });
 });
