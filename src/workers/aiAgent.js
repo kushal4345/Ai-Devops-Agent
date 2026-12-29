@@ -227,13 +227,14 @@ const createGeminiClient = ({
         generationConfig: {
           temperature,
           maxOutputTokens,
+          thinkingConfig: { thinkingLevel: "LOW" },
         },
       };
 
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       let res;
       try {
-        res = await axios.post(url, body, { timeout: 60000 });
+        res = await axios.post(url, body, { timeout: 90000 });
       } catch (e) {
         const status = e.response?.status;
         const dataStr = e.response?.data ? JSON.stringify(e.response.data) : e.message;
@@ -785,13 +786,20 @@ const createModelPool = ({
             const detail = usageMatch
               ? ` (Used ${usageMatch[2]} + Req ${usageMatch[3]} / ${usageMatch[1]})`
               : "";
+            let transientDetail = "";
+            if (!isModelUnavailable && !isParseGlitch && !isRateLimit) {
+              const apiMsg =
+                err?.response?.data?.error?.message ||
+                (msg.includes("timeout") ? "request timeout" : msg.slice(0, 100));
+              transientDetail = ` (${status ? `HTTP ${status}: ` : ""}${String(apiMsg).slice(0, 110)})`;
+            }
             const reasonLabel = isModelUnavailable
               ? "model unavailable"
               : isParseGlitch
                 ? "output parse glitch"
                 : isRateLimit
                   ? `rate limit${detail}`
-                  : "transient error";
+                  : `transient error${transientDetail}`;
             await log(
               nextReady.waitMs === 0 && nextReady.spec.id !== spec.id
                 ? `${providerLabel} ${reasonLabel} on ${spec.model} — switching immediately to ${nextReady.spec.id}`
