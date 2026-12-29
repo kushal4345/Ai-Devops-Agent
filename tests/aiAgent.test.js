@@ -475,4 +475,56 @@ describe('runAgent end-to-end ToolNode execution', () => {
     expect(res.isFixed).toBe(true);
     expect(dupGuardMessage).toContain('You already ran search_code("project_id") earlier');
   });
+
+  test('enters Implementation Phase and locks search tools before step limit when no edits made yet', async () => {
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes('cat ')) return { exitCode: 0, stdout: 'const a = 1;\n', stderr: '' };
+          return { exitCode: 0, stdout: 'src/a.js:1:const a = 1;', stderr: '' };
+        },
+      },
+      files: { write: async () => {} },
+    };
+
+    const toolNamesPerStep = [];
+    let turn = 0;
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-3.6-flash', provider: 'gemini', model: 'gemini-3.6-flash', maxInputTokens: 28000 }],
+      primaryBudget: 28000,
+      invoke: async ({ tools }) => {
+        turn++;
+        toolNamesPerStep.push(tools.map((t) => t.name));
+        if (turn <= 11) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: `r${turn}`, name: 'read_file', args: { path: 'src/a.js', startLine: 1, endLine: 10 }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 12) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'src/a.js', oldText: 'const a = 1;', newText: 'const a = 2;' }, type: 'tool_call' }],
+          });
+        }
+        return new AIMessage('Applied fix.');
+      },
+    };
+
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'git diff --stat',
+      initialLogs: 'Monorepo',
+      modelPool: mockPool,
+      issueContext: { upstreamFullName: 'org/repo', issueNumber: 1, issueTitle: 'Fix a', issueBody: 'Change a' },
+    });
+
+    expect(res.isFixed).toBe(true);
+    // Step 1 has all 7 tools including search_code & find_files
+    expect(toolNamesPerStep[0]).toContain('search_code');
+    expect(toolNamesPerStep[0]).toContain('find_files');
+    // Step 11 (index 10) enters Implementation Phase -> search tools removed, edit_file kept!
+    expect(toolNamesPerStep[10]).not.toContain('search_code');
+    expect(toolNamesPerStep[10]).not.toContain('find_files');
+    expect(toolNamesPerStep[10]).toContain('edit_file');
+  });
 });

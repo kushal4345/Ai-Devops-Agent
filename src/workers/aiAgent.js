@@ -9,15 +9,15 @@ const { HumanMessage, SystemMessage, ToolMessage, AIMessage } = require("@langch
 const MAX_ATTEMPTS = 5;
 const REPO_DIR = "/home/user/repo";
 
-// Verified active Gemini models ordered by coding/tool-use intelligence & live availability
-// 3.1-pro-preview-customtools is built specifically for multi-step coding agents; 3.6/3.7-flash give fast high-reasoning fallback
+// Verified active Gemini models ordered by speed, RPM headroom, and coding quality
+// High-RPM Flash models go first with sticky affinity; Pro-CustomTools is available as strong fallback
 const DEFAULT_GEMINI_MODELS = [
-  "gemini-3.1-pro-preview-customtools",
   "gemini-3.6-flash",
+  "gemini-3.5-flash-lite",
   "gemini-3.7-flash",
   "gemini-3.5-flash",
   "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
+  "gemini-3.1-pro-preview-customtools",
 ];
 
 // Verified active Groq tool-calling models (emergency fallback if all Gemini models fail)
@@ -230,14 +230,15 @@ const createGeminiClient = ({
         generationConfig: {
           temperature,
           maxOutputTokens,
-          thinkingConfig: { thinkingLevel: "MEDIUM" },
+          thinkingConfig: { thinkingLevel: model.includes("-pro") ? "MEDIUM" : "LOW" },
         },
       };
 
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const reqTimeoutMs = model.includes("-pro") ? 60000 : 35000;
       let res;
       try {
-        res = await axios.post(url, body, { timeout: 45000 });
+        res = await axios.post(url, body, { timeout: reqTimeoutMs });
       } catch (e) {
         const status = e.response?.status;
         const dataStr = e.response?.data ? JSON.stringify(e.response.data) : e.message;
@@ -646,8 +647,58 @@ const createModelPool = ({
 
   const pickBestModel = (estimatedInputTokens) => {
     const now = Date.now();
-    // 1. Prefer primary-order non-cooling model with TPM headroom (prioritizes Gemini when healthy)
-    for (let idx = 0; idx < specs.length; idx++) {
+    const geminiIndices = specs.map((s, i) => (s.provider === "gemini" ? i : -1)).filter((i) => i >= 0);
+
+    // 1. Sticky affinity: if current model is ready and has headroom, stay on it to avoid bouncing into rate-limited models
+    if (specs[currentIndex]) {
+      const cur = specs[currentIndex];
+      const curInfo = state.get(cur.id);
+      if (curInfo.cooldownUntil <= now && getRecentTokens(cur.id) + estimatedInputTokens < cur.tpmSoftCap) {
+        // If we previously fell back to Groq, upgrade back to Gemini once a Gemini model is healthy
+        if (cur.provider === "groq" && geminiIndices.length > 0) {
+          for (const gIdx of geminiIndices) {
+            const g = specs[gIdx];
+            if (state.get(g.id).cooldownUntil <= now && getRecentTokens(g.id) + estimatedInputTokens < g.tpmSoftCap) {
+              currentIndex = gIdx;
+              return { spec: g, waitMs: 0 };
+            }
+          }
+        }
+        return { spec: cur, waitMs: 0 };
+      }
+    }
+
+    // 2. Prefer any ready Gemini model before falling back to Groq (preserves 28k context window)
+    if (geminiIndices.length > 0) {
+      for (let offset = 0; offset < geminiIndices.length; offset++) {
+        const gIdx = geminiIndices[(offset + Math.max(0, geminiIndices.indexOf(currentIndex))) % geminiIndices.length];
+        const g = specs[gIdx];
+        if (state.get(g.id).cooldownUntil <= now && getRecentTokens(g.id) + estimatedInputTokens < g.tpmSoftCap) {
+          currentIndex = gIdx;
+          return { spec: g, waitMs: 0 };
+        }
+      }
+      // If all Gemini models are cooling down briefly (<=12s) and we have rich context (>3k tokens),
+      // wait for Gemini instead of downgrading to 2.4k Groq and wiping the agent's context!
+      if (estimatedInputTokens > 3000) {
+        let soonestGemini = { idx: geminiIndices[0], spec: specs[geminiIndices[0]], until: Infinity };
+        for (const gIdx of geminiIndices) {
+          const until = state.get(specs[gIdx].id).cooldownUntil;
+          if (until < soonestGemini.until) {
+            soonestGemini = { idx: gIdx, spec: specs[gIdx], until };
+          }
+        }
+        const waitMs = soonestGemini.until - now;
+        if (waitMs > 0 && waitMs <= 12000) {
+          currentIndex = soonestGemini.idx;
+          return { spec: soonestGemini.spec, waitMs };
+        }
+      }
+    }
+
+    // 3. Otherwise pick any non-cooling model with TPM headroom starting from currentIndex
+    for (let offset = 0; offset < specs.length; offset++) {
+      const idx = (currentIndex + offset) % specs.length;
       const s = specs[idx];
       const info = state.get(s.id);
       if (info.cooldownUntil <= now && getRecentTokens(s.id) + estimatedInputTokens < s.tpmSoftCap) {
@@ -655,7 +706,7 @@ const createModelPool = ({
         return { spec: s, waitMs: 0 };
       }
     }
-    // 2. Otherwise rotate across any non-cooling model with lowest recent usage
+    // 4. Otherwise rotate across any non-cooling model with lowest recent usage
     let bestReady = null;
     for (let offset = 0; offset < specs.length; offset++) {
       const idx = (currentIndex + offset) % specs.length;
@@ -672,7 +723,7 @@ const createModelPool = ({
       currentIndex = bestReady.idx;
       return { spec: bestReady.spec, waitMs: 0 };
     }
-    // 3. All models cooling down — wait for the earliest one
+    // 5. All models cooling down — wait for the earliest one
     let soonest = { idx: 0, spec: specs[0], until: Infinity };
     for (let idx = 0; idx < specs.length; idx++) {
       const s = specs[idx];
@@ -778,15 +829,20 @@ const createModelPool = ({
           }
 
           const isHighDemand = status === 503 || msg.includes("UNAVAILABLE") || msg.includes("overloaded");
+          const isTimeout = msg.includes("timeout") || msg.includes("ECONNABORTED");
           const cooldownSec = isModelUnavailable
             ? 300
-            : isHighDemand
-              ? 90
-              : isParseGlitch
-                ? 5
-                : waitMatch
-                  ? Math.ceil(parseFloat(waitMatch[1])) + 3
-                  : 20;
+            : isTimeout
+              ? 180
+              : isHighDemand
+                ? 90
+                : isParseGlitch
+                  ? 5
+                  : waitMatch
+                    ? Math.ceil(parseFloat(waitMatch[1])) + 3
+                    : spec.provider === "gemini" && isRateLimit
+                      ? 60
+                      : 20;
           state.get(spec.id).cooldownUntil = Date.now() + Math.min(cooldownSec, 300) * 1000;
           currentIndex = (specs.indexOf(spec) + 1) % specs.length;
           const nextReady = pickBestModel(estTokens);
@@ -1117,12 +1173,16 @@ const buildAgentGraph = ({
   });
 
   const tools = [...readTools, editFileTool, writeFileTool];
+  const readFileOnlyTool = readTools.find((t) => t.name === "read_file");
+  const implToolsWithRead = [readFileOnlyTool, editFileTool, writeFileTool].filter(Boolean);
+  const editOnlyTools = [editFileTool, writeFileTool];
   const toolNode = new ToolNode(tools);
+  let lastLoggedImplAttempt = -1;
 
   // 2. Define Developer Node (The AI)
   const developerNode = async (state, config) => {
     const stepInAttempt = state.toolSteps + 1;
-    const editedSoFar = config?.configurable?.allModifiedFiles?.size || 0;
+    const editedSoFar = (boundAllModifiedFiles || config?.configurable?.allModifiedFiles)?.size || 0;
 
     if (!loggedPoolInfo) {
       loggedPoolInfo = true;
@@ -1143,12 +1203,33 @@ const buildAgentGraph = ({
       );
     }
 
+    // Two-phase discipline: prevent endless searching by locking search tools & forcing implementation
+    const inEditOnlyPhase =
+      editedSoFar === 0 &&
+      stepInAttempt < MAX_TOOL_STEPS_PER_ATTEMPT &&
+      (stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT - 2 || (state.attempts >= 1 && stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT - 4));
+    const inImplPhase =
+      editedSoFar === 0 &&
+      !inEditOnlyPhase &&
+      stepInAttempt < MAX_TOOL_STEPS_PER_ATTEMPT &&
+      (stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT - 5 || (state.attempts >= 1 && stepInAttempt >= 5));
+
+    if ((inImplPhase || inEditOnlyPhase) && lastLoggedImplAttempt !== state.attempts) {
+      lastLoggedImplAttempt = state.attempts;
+      await log(
+        "Entering Implementation Phase — search tools locked so agent applies code edits now.",
+        "info"
+      );
+    }
+
     const budgetNote =
       stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT
         ? "\nIMPORTANT: You have reached the tool step limit for this attempt. Stop calling tools and write your summary now."
-        : stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT - 3 && editedSoFar === 0
-          ? `\nIMPORTANT: You have used ${stepInAttempt - 1}/${MAX_TOOL_STEPS_PER_ATTEMPT} tool steps and have NOT edited any files yet. Apply your fix right now with edit_file or write_file instead of continuing to browse.`
-          : "";
+        : inEditOnlyPhase
+          ? "\nFINAL IMPLEMENTATION PHASE: Search and read tools are disabled. You have already inspected the codebase. Call edit_file or write_file RIGHT NOW to implement a concrete, clean fix for the issue!"
+          : inImplPhase
+            ? "\nIMPLEMENTATION PHASE: Search tools are now disabled. You already found the relevant files (see ledger). Read exact lines only if needed, then immediately call edit_file or write_file to implement the fix."
+            : "";
 
     const readLimitLabel = highContext ? "150" : "70";
     const ledgerLines = [];
@@ -1183,7 +1264,14 @@ Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
 3. When fixed, stop calling tools so verification runs.${ledgerNote}${budgetNote}`
         );
 
-    const activeTools = stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT ? [] : tools;
+    const activeTools =
+      stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT
+        ? []
+        : inEditOnlyPhase
+          ? editOnlyTools
+          : inImplPhase
+            ? implToolsWithRead
+            : tools;
     const compacted = compactMessages(systemPrompt, state.messages, modelPool.primaryBudget);
     const response = await modelPool.invoke({ messages: compacted, tools: activeTools, log });
 
@@ -1197,9 +1285,8 @@ Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
   const testerNode = async (state, config) => {
     const attemptNumber = state.attempts + 1;
     const sandbox = state.sandbox;
-    const modifiedList = config?.configurable?.allModifiedFiles
-      ? Array.from(config.configurable.allModifiedFiles.keys())
-      : [];
+    const allModMap = boundAllModifiedFiles || config?.configurable?.allModifiedFiles;
+    const modifiedList = allModMap ? Array.from(allModMap.keys()) : [];
 
     const startTime = Date.now();
     let execution;
