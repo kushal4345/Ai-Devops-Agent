@@ -294,7 +294,8 @@ describe('Gemini native integration & multi-provider pool', () => {
       models: ['gemini-3.5-flash', 'openai/gpt-oss-20b'],
       modelFactory: (modelName, _tools, spec) => ({
         invoke: async (msgs) => {
-          seen.push({ modelName, provider: spec.provider, msgCount: msgs.length });
+          const totalChars = msgs.reduce((sum, m) => sum + String(m.content || '').length, 0);
+          seen.push({ modelName, provider: spec.provider, msgCount: msgs.length, totalChars });
           if (spec.provider === 'gemini') {
             const err = new Error('Gemini 429 error: RESOURCE_EXHAUSTED');
             err.status = 429;
@@ -305,7 +306,7 @@ describe('Gemini native integration & multi-provider pool', () => {
       }),
     });
 
-    const bulky = 'line\n'.repeat(800);
+    const bulky = 'line\n'.repeat(1200);
     const msgs = [
       new SystemMessage('Sys'),
       new HumanMessage('Solve bug'),
@@ -322,6 +323,7 @@ describe('Gemini native integration & multi-provider pool', () => {
     expect(seen[0].provider).toBe('gemini');
     expect(seen[1].provider).toBe('groq');
     expect(seen[1].msgCount).toBeLessThan(seen[0].msgCount);
+    expect(seen[1].totalChars).toBeLessThan(seen[0].totalChars);
   });
 });
 
@@ -825,5 +827,197 @@ describe('runAgent end-to-end ToolNode execution', () => {
     expect(attemptsSeen[1].passed).toBe(true);
     expect(res.isFixed).toBe(true);
     expect(files['/home/user/repo/apps/web/store.ts']).toContain('return nextProject;');
+  });
+
+  test('extractIssueSignals strips Markdown images, URLs, and template checkboxes', () => {
+    const signals = extractIssueSignals(
+      '[bug]: Unable to transfer or update a task to another project',
+      [
+        '### Is there an existing issue for this?',
+        '- [X] I have searched the existing issues',
+        '### Current Behavior',
+        'When transferring a task to another project via `project_id` update, it reverts back.',
+        '![image](https://github.com/makeplane/plane/assets/12345/abcd-efgh.png)',
+        '### Browser',
+        'Google Chrome',
+      ].join('\n')
+    );
+
+    expect(signals).toContain('project_id');
+    expect(signals).toContain('transfer');
+    expect(signals.map((s) => s.toLowerCase())).not.toContain('searched');
+    expect(signals.map((s) => s.toLowerCase())).not.toContain('image');
+    expect(signals.map((s) => s.toLowerCase())).not.toContain('https');
+    expect(signals.map((s) => s.toLowerCase())).not.toContain('chrome');
+    expect(signals.map((s) => s.toLowerCase())).not.toContain('github');
+  });
+
+  test('compactMessages trims oversized turn 0 under tight Groq budget so latest read_file is kept', () => {
+    const sys = new SystemMessage('System prompt');
+    const hugeInitial = new HumanMessage(`Issue details:\n${'A'.repeat(6000)}`);
+    const readCall = new AIMessage({
+      content: '',
+      tool_calls: [{ id: 'r1', name: 'read_file', args: { path: 'apps/api/issue.py', startLine: 1, endLine: 100 } }],
+    });
+    const readResult = new ToolMessage({
+      tool_call_id: 'r1',
+      name: 'read_file',
+      content: 'class IssueSerializer:\n    project_id = fields.UUIDField()',
+    });
+
+    const compacted = compactMessages(sys, [hugeInitial, readCall, readResult], 3400);
+    // System + trimmed Human + latest readCall + latest readResult = 4 messages (NOT dropped!)
+    expect(compacted).toHaveLength(4);
+    expect(compacted[1].content).toContain('[issue context trimmed for compact model]');
+    expect(compacted[3].content).toContain('class IssueSerializer');
+  });
+
+  test('createModelPool puts daily RPD-exhausted model on long cooldown and never hammers it', async () => {
+    const calls = [];
+    const logs = [];
+    const pool = createModelPool({
+      models: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'],
+      modelFactory: (modelName) => ({
+        invoke: async () => {
+          calls.push(modelName);
+          if (modelName === 'openai/gpt-oss-20b') {
+            const err = new Error('429 rate_limit_exceeded: Limit 100, Used 100, Requested 1');
+            err.status = 429;
+            throw err;
+          }
+          return new AIMessage('Handled cleanly by fallback');
+        },
+      }),
+    });
+
+    // Two sequential calls: 20b should only be tried ONCE, never retried on second invoke!
+    const res1 = await pool.invoke({
+      messages: [new SystemMessage('Sys'), new HumanMessage('Turn 1')],
+      tools: [],
+      log: async (m) => logs.push(m),
+    });
+    const res2 = await pool.invoke({
+      messages: [new SystemMessage('Sys'), new HumanMessage('Turn 2')],
+      tools: [],
+      log: async (m) => logs.push(m),
+    });
+
+    expect(res1.content).toBe('Handled cleanly by fallback');
+    expect(res2.content).toBe('Handled cleanly by fallback');
+    expect(calls).toEqual(['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'openai/gpt-oss-120b']);
+  });
+
+  test('blocks identical read_file loop after 2 repeats and resets after edit_file', async () => {
+    const files = { '/home/user/repo/src/x.js': 'const x = 1;\n' };
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes('wc -l')) return { exitCode: 0, stdout: '1', stderr: '' };
+          if (cmd.includes('nl -ba')) return { exitCode: 0, stdout: `1\t${files['/home/user/repo/src/x.js'].trim()}`, stderr: '' };
+          if (cmd.includes('cat ')) return { exitCode: 0, stdout: files['/home/user/repo/src/x.js'], stderr: '' };
+          if (cmd.includes('git status --porcelain')) return { exitCode: 0, stdout: ' M src/x.js', stderr: '' };
+          return { exitCode: 0, stdout: 'src/x.js | 2 +-', stderr: '' };
+        },
+      },
+      files: {
+        write: async (p, content) => {
+          files[p] = content;
+        },
+      },
+    };
+
+    let turn = 0;
+    let thirdReadResp = '';
+    let postEditReadResp = '';
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-4-helium', provider: 'gemini', model: 'gemini-4-helium', maxInputTokens: 28000 }],
+      primaryBudget: 28000,
+      invoke: async ({ messages }) => {
+        turn++;
+        if (turn <= 3) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: `r${turn}`, name: 'read_file', args: { path: 'src/x.js', startLine: 1, endLine: 20 }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 4) {
+          thirdReadResp = String(messages[messages.length - 1].content);
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'src/x.js', oldText: 'const x = 1;', newText: 'const x = 2;' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 5) {
+          // Re-reading after edit should be allowed again (counter reset!)
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'r4', name: 'read_file', args: { path: 'src/x.js', startLine: 1, endLine: 20 }, type: 'tool_call' }],
+          });
+        }
+        postEditReadResp = String(messages[messages.length - 1].content);
+        return new AIMessage('Fixed x to 2.');
+      },
+    };
+
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'git diff --stat',
+      initialLogs: 'Monorepo',
+      modelPool: mockPool,
+      enableReviewGate: false,
+      issueContext: { upstreamFullName: 'org/repo', issueNumber: 9, issueTitle: 'Fix x', issueBody: 'Set x = 2' },
+    });
+
+    expect(res.isFixed).toBe(true);
+    expect(thirdReadResp).toContain('You ALREADY read src/x.js:1-20 2 times earlier');
+    expect(postEditReadResp).toContain('const x = 2;');
+  });
+
+  test('FINAL IMPLEMENTATION PHASE exposes ONLY edit_file and write_file (no get_git_diff escape hatch)', async () => {
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes('cat ')) return { exitCode: 0, stdout: 'const a = 1;\n', stderr: '' };
+          if (cmd.includes('git status --porcelain')) return { exitCode: 0, stdout: ' M src/a.js', stderr: '' };
+          return { exitCode: 0, stdout: 'src/a.js | 2 +-', stderr: '' };
+        },
+      },
+      files: { write: async () => {} },
+    };
+
+    const toolNamesPerStep = [];
+    let turn = 0;
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-4-helium', provider: 'gemini', model: 'gemini-4-helium', maxInputTokens: 28000 }],
+      primaryBudget: 28000,
+      invoke: async ({ tools }) => {
+        turn++;
+        toolNamesPerStep.push(tools.map((t) => t.name));
+        // gemini maxToolSteps = 22 -> inEditOnlyPhase starts at step 20 (index 19)
+        if (turn <= 19) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: `r${turn}`, name: 'read_file', args: { path: `src/f${turn}.js`, startLine: 1, endLine: 10 }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 20) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'src/a.js', oldText: 'const a = 1;', newText: 'const a = 2;' }, type: 'tool_call' }],
+          });
+        }
+        return new AIMessage('Applied fix.');
+      },
+    };
+
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'git diff --stat',
+      initialLogs: 'Monorepo',
+      modelPool: mockPool,
+      enableReviewGate: false,
+      issueContext: { upstreamFullName: 'org/repo', issueNumber: 10, issueTitle: 'Fix a', issueBody: 'Set a = 2' },
+    });
+
+    expect(res.isFixed).toBe(true);
+    expect(toolNamesPerStep[19]).toEqual(['edit_file', 'write_file']);
   });
 });

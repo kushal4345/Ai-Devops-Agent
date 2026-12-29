@@ -9,28 +9,34 @@ const { HumanMessage, SystemMessage, ToolMessage, AIMessage } = require("@langch
 const MAX_ATTEMPTS = 5;
 const REPO_DIR = "/home/user/repo";
 
-// Verified active Gemini models ordered by speed, RPM headroom, and coding quality
-// High-RPM Flash models go first with sticky affinity; Pro-CustomTools is available as strong fallback
+// Verified live tool-calling Gemini models ordered by coding capability, speed, and independent quota buckets
 const DEFAULT_GEMINI_MODELS = [
+  "gemini-4-helium",
+  "gemini-4-neon",
+  "gemini-3-flash-preview",
   "gemini-3.6-flash",
+  "gemini-3.1-flash-lite",
   "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
   "gemini-3.7-flash",
   "gemini-3.5-flash",
   "gemini-3.8-flash",
   "gemini-3.1-pro-preview-customtools",
+  "gemini-3.1-pro-preview",
 ];
 
-// Verified active Groq tool-calling models (emergency fallback if all Gemini models fail)
+// Verified active Groq tool-calling models (emergency fallback if all Gemini models are cooling down)
+// Ordered strongest-first; all have 8,000 TPM on Groq free tier
 const DEFAULT_GROQ_MODELS = [
-  "openai/gpt-oss-20b",
   "openai/gpt-oss-120b",
   "qwen/qwen3.8-27b",
+  "openai/gpt-oss-20b",
 ];
 
-// Provider-specific token budgets: generous 28k context for Gemini (1M window), tight 2.4k for Groq 8k TPM
+// Provider-specific token budgets: generous 28k context for Gemini (1M window), 3.4k for Groq 8k TPM
 const GEMINI_INPUT_TOKEN_BUDGET = 28000;
 const GEMINI_COMPLETION_TOKENS = 4096;
-const MAX_INPUT_TOKEN_BUDGET = 2400;
+const MAX_INPUT_TOKEN_BUDGET = 3400;
 const MAX_COMPLETION_TOKENS = 1536;
 const MAX_TOOL_STEPS_PER_ATTEMPT = 16;
 
@@ -235,7 +241,7 @@ const createGeminiClient = ({
       };
 
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const reqTimeoutMs = model.includes("-pro") ? 60000 : 35000;
+      const reqTimeoutMs = model.includes("-pro") || model.includes("gemini-4") ? 60000 : 35000;
       let res;
       try {
         res = await axios.post(url, body, { timeout: reqTimeoutMs });
@@ -610,9 +616,17 @@ const compactMessages = (systemPrompt, messages, maxTokens = MAX_INPUT_TOKEN_BUD
     });
   });
 
-  // Always retain turn 0 (initial HumanMessage) + latest turns within token budget
+  // Always retain turn 0 (initial HumanMessage) + latest turns within token budget.
+  // When compacting for tight budgets (e.g. Groq 8k TPM fallback), trim turn 0 so the agent
+  // ALWAYS retains room for its latest read_file outputs instead of wiping them and re-reading in a loop!
   const systemTokens = estimateMessageTokens(systemPrompt) + 450; // include tool schema overhead
-  const firstTurn = compactedTurns[0];
+  let firstTurn = compactedTurns[0];
+  if (maxTokens <= 4000 && firstTurn.length === 1 && getMessageType(firstTurn[0]) === "human") {
+    const rawFirst = extractTextContent(firstTurn[0].content);
+    if (rawFirst.length > 2200) {
+      firstTurn = [new HumanMessage(`${rawFirst.slice(0, 2150)}\n...[issue context trimmed for compact model]`)];
+    }
+  }
   const firstTurnTokens = firstTurn.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
 
   let usedTokens = systemTokens + firstTurnTokens;
@@ -663,7 +677,7 @@ const createModelPool = ({
 
   const state = new Map();
   for (const s of specs) {
-    state.set(s.id, { cooldownUntil: 0, recentUsage: [] });
+    state.set(s.id, { cooldownUntil: 0, recentUsage: [], consecutive429s: 0 });
   }
   let currentIndex = 0;
 
@@ -795,7 +809,7 @@ const createModelPool = ({
 
       // Auto-compact if switching from high-budget Gemini to tighter Groq bucket
       let callMessages = activeMessages;
-      if (estTokens > spec.maxInputTokens && activeMessages.length > 2) {
+      if (estTokens > spec.maxInputTokens && activeMessages.length >= 2) {
         callMessages = compactMessages(activeMessages[0], activeMessages.slice(1), spec.maxInputTokens);
       }
 
@@ -824,6 +838,7 @@ const createModelPool = ({
         const actualTokens = response?.usage_metadata?.total_tokens;
         const outTokens = estimateMessageTokens(response);
         recordUsage(spec.id, actualTokens || estTokens + outTokens);
+        state.get(spec.id).consecutive429s = 0;
 
         // Guard against models (e.g. Qwen/Groq) emitting raw <tool_call> XML text instead of structured tool calls
         if (tools.length > 0 && (!response?.tool_calls || response.tool_calls.length === 0)) {
@@ -878,20 +893,38 @@ const createModelPool = ({
 
           const isHighDemand = status === 503 || msg.includes("UNAVAILABLE") || msg.includes("overloaded");
           const isTimeout = msg.includes("timeout") || msg.includes("ECONNABORTED");
-          const cooldownSec = isModelUnavailable
-            ? 300
-            : isTimeout
-              ? 180
-              : isHighDemand
-                ? 90
-                : isParseGlitch
-                  ? 5
-                  : waitMatch
-                    ? Math.ceil(parseFloat(waitMatch[1])) + 3
-                    : spec.provider === "gemini" && isRateLimit
-                      ? 60
-                      : 20;
-          state.get(spec.id).cooldownUntil = Date.now() + Math.min(cooldownSec, 300) * 1000;
+          // Detect daily request/token quota exhaustion (e.g. Groq "Limit 100, Used 100, Requested 1" or "per day")
+          const isDailyQuotaExhausted =
+            /per day|\bRPD\b|\bTPD\b|PerDay/i.test(msg) ||
+            (usageMatch &&
+              parseInt(usageMatch[3], 10) <= 2 &&
+              parseInt(usageMatch[2], 10) >= parseInt(usageMatch[1], 10));
+
+          const modelEntry = state.get(spec.id);
+          if (isRateLimit) {
+            modelEntry.consecutive429s = (modelEntry.consecutive429s || 0) + 1;
+          }
+
+          let cooldownSec;
+          if (isDailyQuotaExhausted) {
+            cooldownSec = 900; // 15 min: don't hammer an exhausted daily RPD cap 20 times in a row!
+          } else if (isModelUnavailable) {
+            cooldownSec = 600;
+          } else if (isTimeout) {
+            cooldownSec = 180;
+          } else if (isHighDemand) {
+            cooldownSec = 90;
+          } else if (isParseGlitch) {
+            cooldownSec = 5;
+          } else if (waitMatch) {
+            cooldownSec = Math.ceil(parseFloat(waitMatch[1])) + 3;
+          } else if (spec.provider === "gemini" && isRateLimit) {
+            // Escalate cooldown on consecutive 429s (60s -> 300s -> 900s) so exhausted Gemini daily quotas don't burn 4 minutes
+            cooldownSec = modelEntry.consecutive429s >= 3 ? 900 : modelEntry.consecutive429s === 2 ? 300 : 60;
+          } else {
+            cooldownSec = 20;
+          }
+          modelEntry.cooldownUntil = Date.now() + Math.min(cooldownSec, 900) * 1000;
           currentIndex = (specs.indexOf(spec) + 1) % specs.length;
           const nextReady = pickBestModel(estTokens);
 
@@ -958,10 +991,10 @@ const buildRepoMap = async (sandbox) => {
   try {
     const res = await runSandboxCommand(
       sandbox,
-      `find "${REPO_DIR}" -maxdepth 2 -type d -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' | sed 's|^${REPO_DIR}/||' | grep -v '^${REPO_DIR}$' | sort | head -n 45`
+      `find "${REPO_DIR}" -maxdepth 3 -type d -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -path '*/migrations*' -not -path '*/locales*' | sed 's|^${REPO_DIR}/||' | grep -v '^${REPO_DIR}$' | sort | head -n 65`
     );
     const out = (res.stdout || "").trim();
-    return out ? out.slice(0, 1200) : "";
+    return out ? out.slice(0, 1600) : "";
   } catch {
     return "";
   }
@@ -975,6 +1008,10 @@ const ISSUE_STOPWORDS = new Set([
   "please", "summary", "description", "about", "after", "before", "trying", "unable", "working",
   "work", "item", "items", "make", "need", "needs", "want", "request", "requests", "same",
   "other", "another", "each", "many", "most", "using", "used", "while", "during", "self", "hosted",
+  "searched", "search", "image", "images", "https", "http", "github", "assets", "browser",
+  "chrome", "google", "firefox", "safari", "edge", "cloud", "version", "actual", "screenshot",
+  "video", "attached", "clicking", "click", "select", "selecting", "selected", "moves", "moving",
+  "back", "original", "create", "edit", "changing", "change", "trying", "across",
 ]);
 
 /**
@@ -982,7 +1019,13 @@ const ISSUE_STOPWORDS = new Set([
  * and domain keywords from an issue or failure log for zero-LLM pre-localization.
  */
 const extractIssueSignals = (title = "", body = "", logs = "") => {
-  const combined = `${title}\n${body}\n${logs.slice(-800)}`;
+  // Strip markdown images, URLs, and issue-template checkbox boilerplate before extracting signals
+  const cleanBody = String(body || "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/^-\s*\[[xX ]\]\s*I have searched.*$/gim, " ")
+    .replace(/^###\s*(Is there an existing issue|Browser|Version|Steps to reproduce|Current behavior|Expected behavior).*$/gim, " ");
+  const combined = `${title}\n${cleanBody}\n${String(logs || "").slice(-800)}`;
   const signals = [];
   const seen = new Set();
   const add = (term) => {
@@ -1022,8 +1065,8 @@ const extractIssueSignals = (title = "", body = "", logs = "") => {
     add(m[1]);
   }
 
-  // 5. High-value domain words from title (prioritized) then body
-  for (const src of [title, body.slice(0, 800)]) {
+  // 5. High-value domain words from title (prioritized) then cleaned body
+  for (const src of [title, cleanBody.slice(0, 800)]) {
     for (const word of src.split(/[^A-Za-z0-9_-]+/)) {
       if (word.length >= 5) add(word);
     }
@@ -1043,7 +1086,7 @@ const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = ""
 
   const t0 = Date.now();
   const scores = new Map(); // relPath -> { score, hits: Set, sampleLine: string }
-  const excludes = `--exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=__pycache__ --exclude-dir=.turbo --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' --exclude='*.min.js' --exclude='*.map' --exclude='*.svg' --exclude='*.snap' --exclude='*.md'`;
+  const excludes = `--exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=__pycache__ --exclude-dir=.turbo --exclude-dir=migrations --exclude-dir=locales --exclude-dir=i18n --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' --exclude='*.min.js' --exclude='*.map' --exclude='*.svg' --exclude='*.snap' --exclude='*.md' --exclude='*.json' --exclude='*.css' --exclude='*.html' --exclude='*.po'`;
 
   const topSignals = signals.slice(0, 6);
   await Promise.all(
@@ -1365,7 +1408,15 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       const start = Math.max(1, startLine);
       const end = Math.min(start + (maxReadLines - 1), Math.max(start, endLine));
       const rel = target.replace(`${REPO_DIR}/`, "");
-      if (ledger?.reads) ledger.reads.add(`${rel}:${start}-${end}`);
+      const readKey = `${rel}:${start}-${end}`;
+      if (ledger?.readCounts) {
+        const prevCount = ledger.readCounts.get(readKey) || 0;
+        ledger.readCounts.set(readKey, prevCount + 1);
+        if (prevCount >= 2) {
+          return `You ALREADY read ${readKey} ${prevCount} times earlier — stop re-reading the same lines! Either inspect a different file/layer (e.g. web frontend or app views/serializers) or apply your code fix now with edit_file.`;
+        }
+      }
+      if (ledger?.reads) ledger.reads.add(readKey);
       if (log) await log(`Tool: read_file("${rel}", lines ${start}-${end})`, "info");
       const countRes = await runSandboxCommand(sandbox, `wc -l < "${target}" 2>/dev/null || echo 0`);
       const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
@@ -1443,7 +1494,7 @@ const buildAgentGraph = ({
   const highContext = modelPool.specs?.[0]?.provider === "gemini";
   const maxToolSteps = highContext ? 22 : MAX_TOOL_STEPS_PER_ATTEMPT;
   let loggedPoolInfo = false;
-  const ledger = { searches: new Set(), reads: new Set() };
+  const ledger = { searches: new Set(), reads: new Set(), readCounts: new Map() };
 
   const log = async (msg, level = "info") => {
     console.log(`[AIAgent] ${msg}`);
@@ -1488,6 +1539,9 @@ const buildAgentGraph = ({
       }
       await sandbox.files.write(target, updated);
       const relPath = target.replace(`${REPO_DIR}/`, "");
+      for (const k of Array.from(ledger.readCounts.keys())) {
+        if (k.startsWith(`${relPath}:`)) ledger.readCounts.delete(k);
+      }
       if (modifiedFiles) {
         modifiedFiles.set(relPath, reason || "AI code fix");
       }
@@ -1523,6 +1577,9 @@ const buildAgentGraph = ({
       }
       await sandbox.files.write(target, content);
       const relPath = target.replace(`${REPO_DIR}/`, "");
+      for (const k of Array.from(ledger.readCounts.keys())) {
+        if (k.startsWith(`${relPath}:`)) ledger.readCounts.delete(k);
+      }
       if (modifiedFiles) {
         modifiedFiles.set(relPath, reason || "AI code fix");
       }
@@ -1544,7 +1601,8 @@ const buildAgentGraph = ({
   const fileOutlineOnlyTool = readTools.find((t) => t.name === "file_outline");
   const gitDiffOnlyTool = readTools.find((t) => t.name === "get_git_diff");
   const implToolsWithRead = [fileOutlineOnlyTool, readFileOnlyTool, editFileTool, writeFileTool, gitDiffOnlyTool].filter(Boolean);
-  const editOnlyTools = [editFileTool, writeFileTool, gitDiffOnlyTool].filter(Boolean);
+  // Zero escape hatches in FINAL IMPLEMENTATION PHASE — only edit_file and write_file allowed!
+  const editOnlyTools = [editFileTool, writeFileTool].filter(Boolean);
   const toolNode = new ToolNode(tools);
   let lastLoggedImplAttempt = -1;
 
@@ -1908,7 +1966,7 @@ const runAgent = async (sandbox, options = {}) => {
   };
 
   const finalState = await app.invoke(initialState, {
-    recursionLimit: 180,
+    recursionLimit: 320,
     configurable: { sandbox, modifiedFiles, allModifiedFiles },
   });
 
