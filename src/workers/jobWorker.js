@@ -249,15 +249,21 @@ const jobWorker = new Worker(
 
       await appendJobLog(
         jobId,
-        `Initializing E2B Cloud Sandbox for ${repo.fullName}${dbJob.upstreamFullName ? ` (upstream: ${dbJob.upstreamFullName})` : ''}...`
+        `Initializing E2B Cloud Sandbox (15m lifetime) for ${repo.fullName}${dbJob.upstreamFullName ? ` (upstream: ${dbJob.upstreamFullName})` : ''}...`
       );
-      const sandbox = await Sandbox.create();
+      const SANDBOX_TIMEOUT_MS = 15 * 60 * 1000;
+      const sandbox = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
+      // Keep-alive heartbeat: extend sandbox lifetime every 2 minutes so long jobs never expire mid-run
+      const sandboxHeartbeat = setInterval(() => {
+        sandbox.setTimeout(SANDBOX_TIMEOUT_MS).catch(() => {});
+      }, 2 * 60 * 1000);
+      if (typeof sandboxHeartbeat.unref === 'function') sandboxHeartbeat.unref();
 
       try {
-        await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${branch})...`);
+        await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${branch}, shallow)...`);
         const cloneRes = await runSandboxCommand(
           sandbox,
-          `git clone --branch "${branch}" --single-branch "${cloneUrl}" ${REPO_DIR}`
+          `git clone --depth 1 --branch "${branch}" --single-branch "${cloneUrl}" ${REPO_DIR}`
         );
         if (cloneRes.exitCode !== 0) {
           const safeErr = (cloneRes.stderr || cloneRes.stdout || 'Unknown git clone error').replace(
@@ -285,11 +291,12 @@ const jobWorker = new Worker(
         let turboMissing = false;
         let skipRootBaseline = false;
 
-        if (isOssFind && isMonorepo) {
+        if ((isOssFind || isOssSolve) && isMonorepo) {
           skipRootBaseline = true;
+          turboMissing = true;
           await appendJobLog(
             jobId,
-            `Detected ${language} ${packageManager} monorepo — skipping full workspace install for fast read-only audit.`
+            `Detected ${language} ${packageManager} monorepo — skipping full workspace install for fast ${isOssFind ? 'audit' : 'issue solving'} (scoped/syntax verification enabled).`
           );
         } else {
           await appendJobLog(
@@ -739,7 +746,12 @@ const jobWorker = new Worker(
           await appendJobLog(jobId, 'Tests passed! Job completed successfully.', 'success');
         }
       } finally {
-        await sandbox.kill();
+        clearInterval(sandboxHeartbeat);
+        try {
+          await sandbox.kill();
+        } catch (killErr) {
+          console.warn(`[JobWorker] Sandbox cleanup warning for ${jobId}: ${killErr.message}`);
+        }
       }
 
       await prisma.job.update({
@@ -760,7 +772,11 @@ const jobWorker = new Worker(
       throw err;
     }
   },
-  { connection: redisConnection }
+  {
+    connection: redisConnection,
+    lockDuration: 180000,
+    stalledInterval: 60000,
+  }
 );
 
 jobWorker.on('completed', (job) => {

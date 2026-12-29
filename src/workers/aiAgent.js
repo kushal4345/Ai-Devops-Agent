@@ -10,10 +10,11 @@ const MAX_ATTEMPTS = 5;
 const REPO_DIR = "/home/user/repo";
 
 // Verified active Gemini models (1M context window, high TPM, native tool calling)
+// Flash-lite is placed right after 3.5-flash so 503 demand spikes jump immediately to the fastest model
 const DEFAULT_GEMINI_MODELS = [
   "gemini-3.5-flash",
-  "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
   "gemini-flash-latest",
 ];
 
@@ -307,6 +308,10 @@ const runSandboxCommand = async (sandbox, command, timeoutMs = 300000) => {
       error: res.error || null,
     };
   } catch (err) {
+    const errText = `${err?.stderr || ""} ${err?.message || ""}`;
+    if (/not running anymore|sandbox.*not found/i.test(errText)) {
+      throw new Error(`E2B Sandbox stopped unexpectedly: ${err.message || errText.trim()}`);
+    }
     return {
       exitCode: err.exitCode ?? 1,
       stdout: err.stdout || "",
@@ -770,13 +775,16 @@ const createModelPool = ({
             activeMessages = compactMessages(activeMessages[0], activeMessages.slice(1), 1500);
           }
 
+          const isHighDemand = status === 503 || msg.includes("UNAVAILABLE") || msg.includes("overloaded");
           const cooldownSec = isModelUnavailable
             ? 300
-            : isParseGlitch
-              ? 5
-              : waitMatch
-                ? Math.ceil(parseFloat(waitMatch[1])) + 3
-                : 20;
+            : isHighDemand
+              ? 90
+              : isParseGlitch
+                ? 5
+                : waitMatch
+                  ? Math.ceil(parseFloat(waitMatch[1])) + 3
+                  : 20;
           state.get(spec.id).cooldownUntil = Date.now() + Math.min(cooldownSec, 300) * 1000;
           currentIndex = (specs.indexOf(spec) + 1) % specs.length;
           const nextReady = pickBestModel(estTokens);
