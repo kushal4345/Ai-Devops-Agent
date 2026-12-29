@@ -47,3 +47,13 @@ export const rerunJob = async (jobId) => {
   const response = await apiClient.post(`/jobs/${jobId}/rerun`);
   return response.data;
 };
+
+/**
+ * Confirm and publish upstream PR (+ optional upstream issue comment) after fork CI passes
+ * @param {string} jobId
+ * @param {Object} options
+ */
+export const publishUpstreamPR = async (jobId, options = {}) => {
+  const response = await apiClient.post(`/jobs/${jobId}/publish-upstream`, options);
+  return response.data;
+};

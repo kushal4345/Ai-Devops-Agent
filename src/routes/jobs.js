@@ -22,4 +22,7 @@ router.get('/:jobId', jobController.getJobStatus);
 // POST /api/jobs/:jobId/rerun → Re-run an existing job with the same configuration
 router.post('/:jobId/rerun', jobController.rerunJob);
 
+// POST /api/jobs/:jobId/publish-upstream → User confirms publishing upstream PR & optional issue comment after fork CI passes
+router.post('/:jobId/publish-upstream', jobController.publishUpstream);
+
 module.exports = router;

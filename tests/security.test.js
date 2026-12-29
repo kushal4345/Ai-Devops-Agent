@@ -105,6 +105,7 @@ describe('Phase 1 Security Regression Tests', () => {
       runAgent,
       sleep: async () => {},
       pollIntervalMs: 5,
+      stabilityWindowMs: 0,
       initialAppearTimeoutMs: 10,
     });
 

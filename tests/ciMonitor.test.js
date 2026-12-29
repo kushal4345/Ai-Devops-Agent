@@ -79,12 +79,13 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
       runAgent,
       sleep: async () => {},
       pollIntervalMs: 10,
+      stabilityWindowMs: 0,
       initialAppearTimeoutMs: 50,
     });
 
     expect(result).toEqual({
       ciPassed: true,
-      ciState: 'SUCCESS',
+      ciState: 'CI_PASSED',
       roundsUsed: 0,
       finalSha: 'sha_initial_000',
     });
@@ -194,12 +195,13 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
       runAgent,
       sleep: async () => {},
       pollIntervalMs: 10,
+      stabilityWindowMs: 0,
       initialAppearTimeoutMs: 50,
     });
 
     expect(result).toEqual({
       ciPassed: true,
-      ciState: 'SUCCESS',
+      ciState: 'CI_PASSED',
       roundsUsed: 2,
       finalSha: 'sha_fix_round2',
     });
@@ -245,9 +247,9 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
         };
       }),
       getCIFailureDetails: jest.fn(async () => ({
-        summary: 'Failed CI checks: Build',
+        summary: `Failed CI checks: Build #${runIdSeq}`,
         failedNames: ['Build'],
-        logs: 'TypeError: broken build',
+        logs: `TypeError: broken build step ${runIdSeq}`,
       })),
       createIssueComment: jest.fn().mockResolvedValue({}),
     };
@@ -276,6 +278,7 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
         runAgent,
         sleep: async () => {},
         pollIntervalMs: 5,
+        stabilityWindowMs: 0,
         initialAppearTimeoutMs: 20,
       })
     ).rejects.toThrow(/maximum limit of 5 automated fix rounds/i);
@@ -323,12 +326,13 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
       runAgent,
       sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
       pollIntervalMs: 5,
+      stabilityWindowMs: 0,
       initialAppearTimeoutMs: 15,
     });
 
     expect(result).toEqual({
-      ciPassed: true,
-      ciState: 'NONE',
+      ciPassed: false,
+      ciState: 'NO_CI',
       roundsUsed: 0,
       finalSha: 'sha_noci',
     });
@@ -373,12 +377,13 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
       runAgent,
       sleep: async () => {},
       pollIntervalMs: 5,
+      stabilityWindowMs: 0,
       initialAppearTimeoutMs: 20,
     });
 
     expect(result).toEqual({
-      ciPassed: true,
-      ciState: 'ACTION_REQUIRED',
+      ciPassed: false,
+      ciState: 'NEEDS_APPROVAL',
       roundsUsed: 0,
       finalSha: 'sha_fork',
     });
@@ -464,6 +469,7 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
       runAgent,
       sleep: async () => {},
       pollIntervalMs: 5,
+      stabilityWindowMs: 0,
       initialAppearTimeoutMs: 20,
     });
 
@@ -471,7 +477,7 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
     expect(agentCalls).toBe(2);
     expect(result).toEqual({
       ciPassed: true,
-      ciState: 'SUCCESS',
+      ciState: 'CI_PASSED',
       roundsUsed: 2,
       finalSha: 'sha_recovered_fix',
     });

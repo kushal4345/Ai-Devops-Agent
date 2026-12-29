@@ -20,6 +20,9 @@ jest.mock('../src/workers/jobQueue', () => ({
     lrange: jest.fn().mockResolvedValue([
       JSON.stringify({ timestamp: '2026-01-01T00:00:00.000Z', level: 'info', message: 'Test log' }),
     ]),
+    get: jest.fn().mockResolvedValue(null),
+    del: jest.fn().mockResolvedValue(1),
+    rpush: jest.fn().mockResolvedValue(1),
   },
 }));
 
@@ -369,5 +372,54 @@ describe('Backend API', () => {
         }),
       })
     );
+  });
+
+  test('POST /api/jobs/:jobId/publish-upstream publishes upstream PR & issue comment only after fork CI passed', async () => {
+    const { redisConnection } = require('../src/workers/jobQueue');
+    prisma.job.findFirst.mockResolvedValueOnce({
+      id: 'job-up-1',
+      userId: 'user-1',
+      repository: { id: 'repo-1', fullName: 'forkuser/oss-repo' },
+    });
+    redisConnection.get.mockResolvedValueOnce(
+      JSON.stringify({
+        ciPassed: true,
+        upstreamFullName: 'maintainer/oss-repo',
+        upstreamOwner: 'maintainer',
+        upstreamRepoName: 'oss-repo',
+        head: 'forkuser:autoops/issue-42-abc',
+        base: 'main',
+        title: 'fix: resolve #42',
+        body: 'Closes #42',
+        autoCommentIssue: true,
+        issueNumber: 42,
+        issueCommentBodyTemplate: 'Opened verified PR: {{PR_URL}}',
+      })
+    );
+    githubService.createPullRequest.mockResolvedValueOnce({
+      number: 108,
+      html_url: 'https://github.com/maintainer/oss-repo/pull/108',
+    });
+    githubService.createIssueComment.mockResolvedValueOnce({
+      html_url: 'https://github.com/maintainer/oss-repo/issues/42#issuecomment-99',
+    });
+
+    const res = await request(app)
+      .post('/api/jobs/job-up-1/publish-upstream')
+      .set('Authorization', `Bearer ${validToken}`)
+      .send({ postIssueComment: true });
+
+    expect(res.status).toBe(201);
+    expect(res.body.prUrl).toBe('https://github.com/maintainer/oss-repo/pull/108');
+    expect(res.body.issueCommentUrl).toBe('https://github.com/maintainer/oss-repo/issues/42#issuecomment-99');
+    expect(githubService.createPullRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner: 'maintainer',
+        repo: 'oss-repo',
+        head: 'forkuser:autoops/issue-42-abc',
+        base: 'main',
+      })
+    );
+    expect(redisConnection.del).toHaveBeenCalledWith('job:job-up-1:upstream_draft');
   });
 });

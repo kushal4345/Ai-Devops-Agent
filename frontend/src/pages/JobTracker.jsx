@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getJobStatus, createJob, rerunJob } from '../api/jobs';
+import { getJobStatus, createJob, rerunJob, publishUpstreamPR } from '../api/jobs';
 import { createGitHubIssue } from '../api/github';
 import {
   Terminal,
@@ -73,6 +73,8 @@ export default function JobTracker() {
   const [raiseTargetOverride, setRaiseTargetOverride] = useState(null); // 'upstream' | 'fork'
   const [rerunning, setRerunning] = useState(false);
   const [rerunError, setRerunError] = useState('');
+  const [publishingUpstream, setPublishingUpstream] = useState(false);
+  const [publishUpstreamError, setPublishUpstreamError] = useState('');
   const terminalRef = useRef(null);
 
   // Reset local state cleanly when navigating to a new job (e.g. after clicking Re-run Pipeline)
@@ -215,6 +217,30 @@ export default function JobTracker() {
       setRerunError(err?.response?.data?.error || 'Failed to re-run pipeline. Please try again.');
     } finally {
       setRerunning(false);
+    }
+  };
+
+  const handlePublishUpstream = async (postIssueComment = true) => {
+    if (!job || publishingUpstream) return;
+    setPublishUpstreamError('');
+    setPublishingUpstream(true);
+    try {
+      const data = await publishUpstreamPR(job.id, { postIssueComment });
+      setJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              prUrl: data.prUrl || prev.prUrl,
+              prNumber: data.prNumber || prev.prNumber,
+              issueCommentUrl: data.issueCommentUrl || prev.issueCommentUrl,
+              upstreamDraft: null,
+            }
+          : prev
+      );
+    } catch (err) {
+      setPublishUpstreamError(err?.response?.data?.error || 'Failed to publish upstream PR.');
+    } finally {
+      setPublishingUpstream(false);
     }
   };
 
@@ -432,6 +458,65 @@ export default function JobTracker() {
                 <GitBranch size={13} />
                 <span>Branch created:</span>
                 <code>{job.prBranch}</code>
+                {job.ciResult?.ciState && (
+                  <>
+                    <span>&middot;</span>
+                    <strong>
+                      {job.ciResult.ciState === 'CI_PASSED'
+                        ? 'CI passed'
+                        : `CI status: ${job.ciResult.ciState}`}
+                    </strong>
+                  </>
+                )}
+              </div>
+            )}
+
+            {job.upstreamDraft?.ciPassed && (
+              <div className="oss-explanation-box">
+                <div className="oss-explanation-label">
+                  Fork CI passed — confirm before contacting upstream ({job.upstreamDraft.upstreamFullName})
+                </div>
+                <p style={{ margin: '6px 0 10px', fontSize: '0.9rem' }}>
+                  Ready to open upstream PR <code>{job.upstreamDraft.head}</code> &rarr;{' '}
+                  <code>{job.upstreamDraft.base}</code>
+                  {job.upstreamDraft.autoCommentIssue && job.upstreamDraft.issueNumber
+                    ? ` and comment on #${job.upstreamDraft.issueNumber}`
+                    : ''}
+                  .
+                </p>
+                {publishUpstreamError && (
+                  <div className="rerun-error" style={{ marginBottom: 8 }}>
+                    <AlertTriangle size={14} /> {publishUpstreamError}
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="outcome-link-btn primary"
+                    disabled={publishingUpstream}
+                    onClick={() => handlePublishUpstream(Boolean(job.upstreamDraft.autoCommentIssue))}
+                  >
+                    {publishingUpstream ? (
+                      <>
+                        <Loader2 size={14} className="spinner" /> Publishing Upstream...
+                      </>
+                    ) : (
+                      <>
+                        <Send size={14} /> Confirm &amp; Open Upstream PR
+                      </>
+                    )}
+                  </button>
+                  {job.upstreamDraft.autoCommentIssue && job.upstreamDraft.issueNumber && (
+                    <button
+                      type="button"
+                      className="outcome-link-btn"
+                      disabled={publishingUpstream}
+                      onClick={() => handlePublishUpstream(false)}
+                    >
+                      Open Upstream PR Only (No Issue Comment)
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

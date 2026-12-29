@@ -1,5 +1,5 @@
 const { Worker } = require('bullmq');
-const { redisConnection } = require('./jobQueue');
+const { jobQueue, redisConnection } = require('./jobQueue');
 const prisma = require('../utils/prismaClient');
 const { Sandbox } = require('@e2b/code-interpreter');
 const {
@@ -9,12 +9,24 @@ const {
   runSandboxCommand,
   REPO_DIR,
 } = require('./aiAgent');
+const githubService = require('../services/githubService');
 const {
   createPullRequest,
   createIssueComment,
   createIssue,
-} = require('../services/githubService');
-const { watchAndFixPullRequestCI } = require('./ciMonitor');
+  getActionsPermissions,
+  getCombinedCIStatus,
+  getCIFailureDetails,
+  rerunFailedWorkflowJobs,
+} = githubService;
+const {
+  CI_STATES,
+  processCIPollTick,
+  classifyCIFailures,
+  computeErrorFingerprint,
+  inferLocalReproCommand,
+  DEFAULT_MAX_CI_FIX_ROUNDS,
+} = require('./ciMonitor');
 const { solve: solveWithEngine } = require('./solverEngine');
 const {
   syncFromLatestUpstream,
@@ -33,6 +45,37 @@ const {
 } = require('../utils/shellSafety');
 
 const LOG_TTL_SECONDS = 60 * 60 * 24; // 24 hours
+const CI_STATE_TTL_SECONDS = 60 * 60 * 24; // 24 hours
+const UPSTREAM_DRAFT_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+const WORKER_CONCURRENCY = Math.max(1, parseInt(process.env.WORKER_CONCURRENCY || '5', 10) || 5);
+const SANDBOX_TIMEOUT_MS = 15 * 60 * 1000;
+
+const saveCIResult = async (jobId, payload) => {
+  try {
+    await redisConnection.set(`job:${jobId}:ci_result`, JSON.stringify(payload), 'EX', UPSTREAM_DRAFT_TTL_SECONDS);
+  } catch (err) {
+    console.warn(`[JobWorker] Could not persist ci_result for ${jobId}: ${err.message}`);
+  }
+};
+
+const clearCIState = async (jobId) => {
+  try {
+    await redisConnection.del(`job:${jobId}:ci_state`);
+  } catch {}
+};
+
+const saveCIState = async (jobId, state) => {
+  await redisConnection.set(`job:${jobId}:ci_state`, JSON.stringify(state), 'EX', CI_STATE_TTL_SECONDS);
+};
+
+const loadCIState = async (jobId) => {
+  try {
+    const raw = await redisConnection.get(`job:${jobId}:ci_state`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
 
 const slugify = (text = '') =>
   String(text)
@@ -139,9 +182,541 @@ const detectProjectCommands = async (sandbox) => {
  * discoverVerificationCommands, extractFailureSignatures, stageFixFilesOnly).
  */
 
+const failJobWithReason = async (jobId, reason, ciState = CI_STATES.CI_FAILED, meta = {}) => {
+  await clearCIState(jobId);
+  await saveCIResult(jobId, {
+    ciState,
+    ciPassed: false,
+    reason,
+    ...meta,
+  });
+  await appendJobLog(jobId, reason, 'error');
+  await prisma.job.update({
+    where: { id: jobId },
+    data: { status: 'FAILED', completedAt: new Date() },
+  });
+};
+
+/**
+ * Item 27: Non-blocking delayed BullMQ job handler for CI polling & auto-fix rounds.
+ * Keeps worker slots free during CI waits and resumes cleanly after server restarts.
+ */
+const handleCIPollJob = async (job) => {
+  const jobId = job.data?.jobId;
+  if (!jobId) return;
+
+  const state = (await loadCIState(jobId)) || job.data?.state;
+  if (!state) {
+    console.log(`[JobWorker] poll-ci skipped for ${jobId}: no active CI state found.`);
+    return;
+  }
+
+  const dbJob = await prisma.job.findUnique({ where: { id: jobId } });
+  if (!dbJob || ['SUCCESS', 'FAILED', 'CANCELLED'].includes(dbJob.status)) {
+    await clearCIState(jobId);
+    return;
+  }
+
+  const repo = await prisma.repository.findUnique({
+    where: { id: state.repositoryId || dbJob.repositoryId },
+    include: {
+      user: { select: { githubAccessToken: true, username: true } },
+    },
+  });
+  if (!repo || !repo.user?.githubAccessToken) {
+    await failJobWithReason(jobId, 'CI_UNKNOWN: Missing repository or GitHub access token during CI watch.', CI_STATES.CI_UNKNOWN);
+    return;
+  }
+
+  const token = repo.user.githubAccessToken;
+  const log = (msg, level) => appendJobLog(jobId, msg, level);
+
+  const tick = await processCIPollTick({
+    state,
+    token,
+    githubService,
+    jobQueue,
+    redis: redisConnection,
+    prisma,
+    log,
+  });
+
+  if (tick.action === 'RESCHEDULED') {
+    return;
+  }
+
+  if (tick.action === 'DONE') {
+    const finalState = tick.ciState;
+    const roundsUsed = tick.state?.roundsUsed || 0;
+    const finalSha = tick.state?.currentSha || state.currentSha;
+
+    // Item 23: ONLY CI_PASSED may ever be reported as CI passed!
+    if (tick.ciPassed && finalState === CI_STATES.CI_PASSED) {
+      await saveCIResult(jobId, {
+        ciState: CI_STATES.CI_PASSED,
+        ciPassed: true,
+        roundsUsed,
+        finalSha,
+      });
+
+      await appendJobLog(
+        jobId,
+        roundsUsed > 0
+          ? `GitHub CI PASSED on ${state.prOwner}/${state.prRepoName}#${state.prNumber} after ${roundsUsed}/${DEFAULT_MAX_CI_FIX_ROUNDS} automated CI fix round(s)!`
+          : `GitHub CI PASSED on ${state.prOwner}/${state.prRepoName}#${state.prNumber} (${tick.ciStatus?.totalCount || 0} check(s) green & stable)!`,
+        'success'
+      );
+
+      if (roundsUsed > 0 && state.prNumber) {
+        try {
+          await createIssueComment({
+            token,
+            owner: state.prOwner,
+            repo: state.prRepoName,
+            issueNumber: state.prNumber,
+            body: `All GitHub CI checks are now **green** on commit \`${finalSha.slice(0, 7)}\` after ${roundsUsed} automated CI fix round(s).`,
+          });
+        } catch {}
+      }
+
+      // Item 21: For distinct upstream repos, NEVER open upstream PR or comment upstream automatically —
+      // store the verified draft and wait for explicit user confirmation via POST /api/jobs/:jobId/publish-upstream!
+      if (state.hasDistinctUpstream && state.upstreamDraft) {
+        const draftPayload = {
+          ...state.upstreamDraft,
+          ciPassed: true,
+          commitSha: finalSha,
+          roundsUsed,
+          readyAt: new Date().toISOString(),
+        };
+        await redisConnection.set(
+          `job:${jobId}:upstream_draft`,
+          JSON.stringify(draftPayload),
+          'EX',
+          UPSTREAM_DRAFT_TTL_SECONDS
+        );
+        await appendJobLog(
+          jobId,
+          `Fork CI PASSED! Upstream PR to ${draftPayload.upstreamFullName} (${draftPayload.head} -> ${draftPayload.base}) is staged and awaiting your explicit confirmation before opening the upstream PR${draftPayload.autoCommentIssue && draftPayload.issueNumber ? ` or commenting on #${draftPayload.issueNumber}` : ''}.`,
+          'success'
+        );
+      } else if (state.ownRepoIssueComment) {
+        try {
+          const comment = await createIssueComment({
+            token,
+            owner: state.ownRepoIssueComment.owner,
+            repo: state.ownRepoIssueComment.repo,
+            issueNumber: state.ownRepoIssueComment.issueNumber,
+            body: state.ownRepoIssueComment.body,
+          });
+          await prisma.job.update({
+            where: { id: jobId },
+            data: { issueCommentUrl: comment.html_url },
+          });
+          await appendJobLog(jobId, `Posted issue comment after green CI: ${comment.html_url}`, 'success');
+        } catch (commentErr) {
+          await appendJobLog(
+            jobId,
+            `Warning: CI passed, but could not comment on issue #${state.ownRepoIssueComment.issueNumber} (${commentErr?.response?.data?.message || commentErr.message})`,
+            'warning'
+          );
+        }
+      }
+
+      await prisma.job.update({
+        where: { id: jobId },
+        data: { status: 'SUCCESS', completedAt: new Date() },
+      });
+      return;
+    }
+
+    // Honest non-passing final states (NO_CI, NEEDS_APPROVAL, CI_TIMEOUT, CI_CANCELLED, CI_UNKNOWN)
+    const stateMessages = {
+      [CI_STATES.NO_CI]: `NO_CI: No GitHub CI checks ran on ${state.prOwner}/${state.prRepoName}#${state.prNumber}. Verify workflows exist and Actions are enabled at https://github.com/${state.prOwner}/${state.prRepoName}/actions.`,
+      [CI_STATES.NEEDS_APPROVAL]: `NEEDS_APPROVAL: GitHub Actions on ${state.prOwner}/${state.prRepoName}#${state.prNumber} require maintainer approval before running.`,
+      [CI_STATES.CI_TIMEOUT]: `CI_TIMEOUT: Timed out waiting for GitHub CI checks on ${state.prOwner}/${state.prRepoName}#${state.prNumber}.`,
+      [CI_STATES.CI_CANCELLED]: `CI_CANCELLED: GitHub CI workflow(s) on ${state.prOwner}/${state.prRepoName}#${state.prNumber} were cancelled.`,
+      [CI_STATES.CI_UNKNOWN]: `CI_UNKNOWN: Could not determine CI status on ${state.prOwner}/${state.prRepoName}#${state.prNumber} due to GitHub API error(s): ${(tick.ciStatus?.apiErrors || []).join('; ') || tick.reason || 'unknown error'}.`,
+    };
+    const honestMsg = stateMessages[finalState] || `${finalState}: CI did not pass on ${state.prOwner}/${state.prRepoName}#${state.prNumber}.`;
+    await failJobWithReason(jobId, honestMsg, finalState, { roundsUsed, finalSha });
+    return;
+  }
+
+  // tick.action === 'FIX_REQUIRED'
+  const nextState = { ...tick.state };
+  const failureDetails = await getCIFailureDetails({
+    token,
+    owner: nextState.prOwner,
+    repo: nextState.prRepoName,
+    sha: nextState.currentSha,
+    ciStatus: tick.ciStatus,
+  });
+
+  // Item 25: Compare with CI on base commit once & classify failure
+  if (nextState.baseSha && nextState.baseSha !== nextState.currentSha && !nextState.fetchedBaseStatus) {
+    nextState.fetchedBaseStatus = true;
+    try {
+      nextState.cachedBaseStatus = await getCombinedCIStatus({
+        token,
+        owner: nextState.prOwner,
+        repo: nextState.prRepoName,
+        sha: nextState.baseSha,
+      });
+    } catch {
+      nextState.cachedBaseStatus = null;
+    }
+  }
+
+  const classification = classifyCIFailures({
+    baseStatus: nextState.cachedBaseStatus || null,
+    currentStatus: tick.ciStatus,
+    failureDetails,
+  });
+
+  if (classification.primaryCategory === 'ALREADY_FAILING') {
+    await failJobWithReason(
+      jobId,
+      `CI_FAILED (already failing on base commit ${(nextState.baseSha || '').slice(0, 7)}): ${failureDetails.summary} — not modifying code for pre-existing failure.`,
+      CI_STATES.CI_FAILED,
+      { failureCategory: 'ALREADY_FAILING', roundsUsed: nextState.roundsUsed, finalSha: nextState.currentSha }
+    );
+    return;
+  }
+
+  if (classification.primaryCategory === 'INFRA_OR_SECRET') {
+    await failJobWithReason(
+      jobId,
+      `CI_FAILED (missing secret / runner infrastructure error): ${failureDetails.summary} — cannot fix via code edit.`,
+      CI_STATES.CI_FAILED,
+      { failureCategory: 'INFRA_OR_SECRET', roundsUsed: nextState.roundsUsed, finalSha: nextState.currentSha }
+    );
+    return;
+  }
+
+  if (classification.primaryCategory === 'FLAKY') {
+    const unretriedRunIds = classification.flakyRunIds.filter((id) => !nextState.rerunRunIds.includes(id));
+    if (unretriedRunIds.length > 0) {
+      for (const runId of unretriedRunIds) {
+        nextState.rerunRunIds.push(runId);
+        try {
+          await appendJobLog(
+            jobId,
+            `Detected transient/flaky CI failure in workflow run #${runId} — re-running failed jobs once...`,
+            'warning'
+          );
+          await rerunFailedWorkflowJobs({
+            token,
+            owner: nextState.prOwner,
+            repo: nextState.prRepoName,
+            runId,
+          });
+        } catch (rerunErr) {
+          await appendJobLog(jobId, `Could not re-run flaky workflow #${runId}: ${rerunErr.message}`, 'warning');
+        }
+      }
+      nextState.stableSinceMs = null;
+      nextState.startedAtMs = Date.now();
+      await saveCIState(jobId, nextState);
+      await jobQueue.add(
+        'poll-ci',
+        { jobId, state: nextState },
+        { delay: 15000, jobId: `poll-ci-${jobId}-flaky-${Date.now()}` }
+      );
+      return;
+    }
+  }
+
+  // Item 26: Stop early if the exact same CI error repeats across consecutive pushed fixes!
+  const fingerprint = computeErrorFingerprint(failureDetails);
+  if (nextState.seenFingerprints.includes(fingerprint)) {
+    await failJobWithReason(
+      jobId,
+      `Stopping CI fix loop early: same CI error repeated twice (${failureDetails.summary}, fingerprint ${fingerprint}).`,
+      CI_STATES.CI_FAILED,
+      { roundsUsed: nextState.roundsUsed, finalSha: nextState.currentSha, duplicateFingerprint: fingerprint }
+    );
+    return;
+  }
+
+  const maxRounds = DEFAULT_MAX_CI_FIX_ROUNDS;
+  if (nextState.roundsUsed >= maxRounds) {
+    await failJobWithReason(
+      jobId,
+      `PR #${nextState.prNumber} CI pipeline is still failing after reaching the maximum limit of ${maxRounds} automated fix rounds (${failureDetails.summary}).`,
+      CI_STATES.CI_FAILED,
+      { roundsUsed: nextState.roundsUsed, finalSha: nextState.currentSha }
+    );
+    return;
+  }
+
+  nextState.roundsUsed += 1;
+  const round = nextState.roundsUsed;
+  await appendJobLog(
+    jobId,
+    `GitHub CI FAILED on ${nextState.prOwner}/${nextState.prRepoName}#${nextState.prNumber} (${failureDetails.summary}). Starting automated CI fix round ${round}/${maxRounds}...`,
+    'warning'
+  );
+  await prisma.job.update({ where: { id: jobId }, data: { status: 'FIXING' } });
+
+  const encodedFullName = repo.fullName.split('/').map(encodeURIComponent).join('/');
+  const cleanCloneUrl = `https://github.com/${encodedFullName}.git`;
+  const safeFixBranch = validateGitRef(nextState.fixBranch);
+  const gitAuthor = String(repo.user?.username || 'AutoOps AI').replace(/[\r\n]/g, '');
+  const gitEmail = `${gitAuthor.replace(/[^a-zA-Z0-9._-]/g, '') || 'autoops'}@users.noreply.github.com`;
+
+  let sandbox = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
+  const heartbeat = setInterval(() => {
+    sandbox.setTimeout(SANDBOX_TIMEOUT_MS).catch(() => {});
+  }, 2 * 60 * 1000);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
+  try {
+    const cloneRes = await runAuthenticatedGit(sandbox, {
+      args: ['clone', '--depth', '1', '--branch', safeFixBranch, '--single-branch', cleanCloneUrl, REPO_DIR],
+      token,
+      runCmd: runSandboxCommand,
+    });
+    if (cloneRes.exitCode !== 0) {
+      throw new Error(`Could not clone fix branch "${safeFixBranch}" for CI fix round: ${redactSecrets(cloneRes.stderr || cloneRes.stdout, [token])}`);
+    }
+    await stripRemoteToken(sandbox, REPO_DIR, cleanCloneUrl, runSandboxCommand);
+    await runSandboxCommand(
+      sandbox,
+      `cd ${shellQuote(REPO_DIR)} && git config user.name ${shellQuote(gitAuthor)} && git config user.email ${shellQuote(gitEmail)}`
+    );
+
+    const projectInfo = await detectProjectCommands(sandbox);
+    const discoveredCommands = await discoverVerificationCommands(sandbox, runSandboxCommand);
+    if (!projectInfo.isMonorepo && projectInfo.installCmd) {
+      await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${projectInfo.installCmd}`);
+    }
+
+    const baseVerifyFn = createRealVerifier({
+      projectInfo,
+      discoveredCommands,
+      baselineFailures: new Set(),
+      isOssSolve: Boolean(nextState.isOssSolve),
+    });
+
+    // Item 26: Reproduce failure locally where possible and verify with that SAME command before pushing!
+    const reproCmd = inferLocalReproCommand(failureDetails, nextState.testCmd || projectInfo.testCmd);
+    let localReproOutput = '';
+    if (reproCmd) {
+      await appendJobLog(jobId, `Reproducing CI failure locally (${reproCmd})...`, 'info');
+      const reproRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${reproCmd}`, 120000);
+      localReproOutput = `${reproRes.stdout || ''}\n${reproRes.stderr || ''}`.trim();
+    }
+
+    const enrichedLogs = localReproOutput
+      ? `${failureDetails.logs}\n\n=== Local Reproduction (${reproCmd}) ===\n${localReproOutput.slice(-2500)}`
+      : failureDetails.logs;
+
+    const ciRoundVerifyFn = async (sb, modList, vLog) => {
+      const baseVer = await baseVerifyFn(sb, modList, vLog);
+      if (baseVer?.execution?.exitCode !== 0) return baseVer;
+      if (reproCmd && reproCmd !== projectInfo.testCmd && !String(baseVer.command || '').includes(reproCmd)) {
+        const reRun = await runSandboxCommand(sb, `cd ${shellQuote(REPO_DIR)} && ${reproCmd}`, 180000);
+        if (reRun.exitCode !== 0) return { execution: reRun, command: reproCmd };
+      }
+      return baseVer;
+    };
+
+    let latestAttemptNum = nextState.attemptOffset || 1;
+    const onAttempt = async ({ attemptNumber, passed, durationMs: runMs, logs, counts, failureType, modifiedFiles: files }) => {
+      const dbAttemptNumber = (nextState.attemptOffset || 1) + attemptNumber;
+      latestAttemptNum = dbAttemptNumber;
+      await prisma.jobAttempt.create({
+        data: {
+          jobId,
+          attemptNumber: dbAttemptNumber,
+          status: passed ? 'SUCCESS' : 'FAILED',
+          failureType: passed ? null : failureType || 'CI_FAILURE',
+          errorSummary: passed ? null : `[CI Round ${round}/${maxRounds}] ${logs.slice(-900)}`,
+          completedAt: new Date(),
+          testRuns: {
+            create: {
+              totalTests: counts.totalTests,
+              passedTests: counts.passedTests,
+              failedTests: counts.failedTests,
+              skippedTests: counts.skippedTests,
+              durationMs: runMs,
+              status: passed ? 'PASSED' : 'FAILED',
+            },
+          },
+          aiFixes: {
+            create: files.map((f) => ({
+              filePath: f.filePath,
+              description: `[CI Round ${round}/${maxRounds}] ${f.description}`,
+              status: passed ? 'APPLIED' : 'FAILED',
+            })),
+          },
+        },
+      });
+      await prisma.job.update({ where: { id: jobId }, data: { attemptCount: dbAttemptNumber } });
+    };
+
+    const solved = await solveWithEngine({
+      repo: {
+        fullName: repo.fullName,
+        upstreamFullName: dbJob.upstreamFullName || repo.fullName,
+        cloneUrl: cleanCloneUrl,
+        isPrivate: Boolean(repo.isPrivate),
+      },
+      baseSha: nextState.baseSha || nextState.currentSha,
+      issue: nextState.issueContext || null,
+      ciFailure: {
+        prNumber: nextState.prNumber,
+        prUrl: nextState.prUrl,
+        round,
+        maxRounds,
+        summary: failureDetails.summary,
+        failedNames: failureDetails.failedNames,
+        logs: enrichedLogs,
+        failureLogs: enrichedLogs,
+        reproCommand: reproCmd,
+        originalIssueTitle: nextState.issueContext?.issueTitle || '',
+      },
+      sandbox,
+      testCommand: reproCmd || nextState.testCmd,
+      initialLogs: enrichedLogs,
+      verifyFn: ciRoundVerifyFn,
+      previousInteractionId: nextState.solverInteractionId || null,
+      environmentId: nextState.solverEnvironmentId || null,
+      onLog: log,
+      onAttempt,
+    });
+
+    nextState.attemptOffset = latestAttemptNum;
+    nextState.solverInteractionId = solved?.interactionId || nextState.solverInteractionId;
+    nextState.solverEnvironmentId = solved?.environmentId || nextState.solverEnvironmentId;
+
+    if (solved?.blockedReason) {
+      await failJobWithReason(
+        jobId,
+        `CI fix blocked: ${solved.blockedReason}`,
+        CI_STATES.CI_FAILED,
+        { roundsUsed: round, finalSha: nextState.currentSha }
+      );
+      return;
+    }
+
+    if (!solved?.isFixed) {
+      if (round >= maxRounds) {
+        await failJobWithReason(
+          jobId,
+          `PR #${nextState.prNumber} CI pipeline is still failing after ${maxRounds} automated fix rounds (${failureDetails.summary}).`,
+          CI_STATES.CI_FAILED,
+          { roundsUsed: round, finalSha: nextState.currentSha }
+        );
+        return;
+      }
+      await appendJobLog(jobId, `CI fix round ${round}/${maxRounds} could not verify a local fix — scheduling retry...`, 'warning');
+      await saveCIState(jobId, nextState);
+      await jobQueue.add('poll-ci', { jobId, state: nextState }, { delay: 5000, jobId: `poll-ci-${jobId}-retry-${Date.now()}` });
+      return;
+    }
+
+    await prisma.job.update({ where: { id: jobId }, data: { status: 'VERIFYING' } });
+
+    const stageRes = await stageFixFilesOnly(sandbox, REPO_DIR, solved.modifiedFiles || [], runSandboxCommand);
+    if (!stageRes.ok) {
+      if (round >= maxRounds) {
+        await failJobWithReason(jobId, `CI fix round ${round}/${maxRounds} had no valid files to stage (${stageRes.error}).`, CI_STATES.CI_FAILED, { roundsUsed: round });
+        return;
+      }
+      await saveCIState(jobId, nextState);
+      await jobQueue.add('poll-ci', { jobId, state: nextState }, { delay: 5000, jobId: `poll-ci-${jobId}-stage-${Date.now()}` });
+      return;
+    }
+
+    const safeCheckList = (failureDetails.failedNames || [])
+      .join(', ')
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 60);
+    const ciCommitMsg = `fix(ci): resolve ${safeCheckList || 'CI failure'} (round ${round}/${maxRounds})`;
+    const commitRes = await gitCommitWithFile(sandbox, REPO_DIR, ciCommitMsg, runSandboxCommand);
+    if (commitRes.exitCode !== 0) {
+      if (round >= maxRounds) {
+        await failJobWithReason(jobId, `CI fix round ${round}/${maxRounds} produced no committable changes.`, CI_STATES.CI_FAILED, { roundsUsed: round });
+        return;
+      }
+      await saveCIState(jobId, nextState);
+      await jobQueue.add('poll-ci', { jobId, state: nextState }, { delay: 5000, jobId: `poll-ci-${jobId}-commit-${Date.now()}` });
+      return;
+    }
+
+    const shaRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git rev-parse HEAD`);
+    const newSha = (shaRes.stdout || '').trim();
+    const pushRes = await runAuthenticatedGit(sandbox, {
+      repoDir: REPO_DIR,
+      args: ['push', 'origin', safeFixBranch],
+      token,
+      runCmd: runSandboxCommand,
+    });
+    if (pushRes.exitCode !== 0) {
+      throw new Error(`Failed to push CI fix commit in round ${round}/${maxRounds}: ${redactSecrets(pushRes.stderr || pushRes.stdout, [token]).slice(0, 220)}`);
+    }
+
+    nextState.seenFingerprints.push(fingerprint);
+    nextState.currentSha = newSha || nextState.currentSha;
+    nextState.stableSinceMs = null;
+    nextState.lastCheckSignature = '';
+    nextState.startedAtMs = Date.now();
+
+    if (newSha) {
+      await prisma.aIFix.updateMany({
+        where: { jobAttempt: { jobId }, commitSha: null },
+        data: { commitSha: newSha },
+      }).catch(() => {});
+    }
+
+    await appendJobLog(
+      jobId,
+      `Pushed CI fix round ${round}/${maxRounds} (${nextState.currentSha.slice(0, 7)}) to "${safeFixBranch}" — re-checking GitHub CI asynchronously...`,
+      'success'
+    );
+
+    try {
+      const touched = (solved.modifiedFiles || []).map((f) => `- \`${f.filePath}\`: ${f.description}`).join('\n');
+      await createIssueComment({
+        token,
+        owner: nextState.prOwner,
+        repo: nextState.prRepoName,
+        issueNumber: nextState.prNumber,
+        body: [
+          `AutoOps AI detected CI failure (\`${failureDetails.summary}\`) and pushed automated fix **round ${round}/${maxRounds}** (\`${nextState.currentSha.slice(0, 7)}\`).`,
+          solved.summary ? `\n${solved.summary}` : '',
+          touched ? `\n### Updated Files\n${touched}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
+    } catch {}
+
+    await prisma.job.update({ where: { id: jobId }, data: { status: 'CI_RUNNING' } });
+    await saveCIState(jobId, nextState);
+    await jobQueue.add(
+      'poll-ci',
+      { jobId, state: nextState },
+      { delay: 15000, jobId: `poll-ci-${jobId}-r${round}-${Date.now()}` }
+    );
+  } finally {
+    clearInterval(heartbeat);
+    try {
+      await sandbox.kill();
+    } catch {}
+  }
+};
+
 const jobWorker = new Worker(
   'JobQueue',
   async (job) => {
+    if (job.name === 'poll-ci') {
+      return handleCIPollJob(job);
+    }
+
     const { jobId, repositoryId, branch } = job.data;
 
     console.log(`[JobWorker] Picked up job ${jobId} for repo ${repositoryId} on branch ${branch}`);
@@ -156,9 +731,27 @@ const jobWorker = new Worker(
         throw new Error(`Job ${jobId} not found in database.`);
       }
 
+      // Item 27: Crash recovery — if this job already created a branch & PR before a server restart,
+      // resume polling that exact PR instead of cloning/solving/creating a duplicate branch or PR!
+      const existingCIState = await loadCIState(jobId);
+      if (existingCIState && existingCIState.prNumber && existingCIState.fixBranch) {
+        await appendJobLog(
+          jobId,
+          `Resuming existing branch "${existingCIState.fixBranch}" and PR #${existingCIState.prNumber} after restart (no duplicate branch or PR created).`,
+          'info'
+        );
+        await jobQueue.add(
+          'poll-ci',
+          { jobId, state: existingCIState },
+          { delay: 2000, jobId: `poll-ci-${jobId}-resume-${Date.now()}` }
+        );
+        return;
+      }
+
       const jobType = dbJob.jobType || 'CI_FIX';
       const isOssSolve = jobType === 'OSS_SOLVE_ISSUE';
       const isOssFind = jobType === 'OSS_FIND_ISSUE';
+      let handedOffToCIPoll = false;
 
       await prisma.job.update({
         where: { id: jobId },
@@ -185,7 +778,6 @@ const jobWorker = new Worker(
         jobId,
         `Initializing E2B Cloud Sandbox (15m lifetime) for ${repo.fullName}${dbJob.upstreamFullName ? ` (upstream: ${dbJob.upstreamFullName})` : ''}...`
       );
-      const SANDBOX_TIMEOUT_MS = 15 * 60 * 1000;
       let sandbox = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
       // Keep-alive heartbeat: extend active sandbox lifetime every 2 minutes so long jobs never expire mid-run
       const sandboxHeartbeat = setInterval(() => {
@@ -195,28 +787,6 @@ const jobWorker = new Worker(
 
       const gitAuthor = String(repo.user?.username || 'AutoOps AI').replace(/[\r\n]/g, '');
       const gitEmail = `${gitAuthor.replace(/[^a-zA-Z0-9._-]/g, '') || 'autoops'}@users.noreply.github.com`;
-      const recreateSandboxForBranch = async (targetBranch) => {
-        const safeTargetBranch = validateGitRef(targetBranch);
-        try {
-          await sandbox.kill();
-        } catch {}
-        const fresh = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
-        sandbox = fresh;
-        const reClone = await runAuthenticatedGit(fresh, {
-          args: ['clone', '--depth', '1', '--branch', safeTargetBranch, '--single-branch', cleanCloneUrl, REPO_DIR],
-          token,
-          runCmd: runSandboxCommand,
-        });
-        if (reClone.exitCode !== 0) {
-          throw new Error(`Could not re-clone branch ${safeTargetBranch} into fresh sandbox.`);
-        }
-        await stripRemoteToken(fresh, REPO_DIR, cleanCloneUrl, runSandboxCommand);
-        await runSandboxCommand(
-          fresh,
-          `cd ${shellQuote(REPO_DIR)} && git config user.name ${shellQuote(gitAuthor)} && git config user.email ${shellQuote(gitEmail)}`
-        );
-        return fresh;
-      };
 
       try {
         await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${safeBranch}, shallow)...`);
@@ -655,22 +1225,45 @@ const jobWorker = new Worker(
               });
               if (pushRes.exitCode === 0) {
                 const [forkOwner, forkRepoName] = repo.fullName.split('/');
-                const useUpstreamPr = isOssSolve && dbJob.targetPrRepo !== 'fork' && dbJob.upstreamFullName;
-                const [prOwner, prRepoName] = useUpstreamPr
-                  ? dbJob.upstreamFullName.split('/')
-                  : [forkOwner, forkRepoName];
-                const prHead = useUpstreamPr ? `${forkOwner}:${fixBranch}` : fixBranch;
-                const prBase = useUpstreamPr ? dbJob.upstreamDefaultBranch || branch : branch;
+                const hasDistinctUpstream = Boolean(
+                  isOssSolve &&
+                    dbJob.targetPrRepo !== 'fork' &&
+                    dbJob.upstreamFullName &&
+                    dbJob.upstreamFullName !== repo.fullName
+                );
+
+                // Item 21: Check if GitHub Actions are enabled on the user's fork before waiting on CI
+                const actionsPerms = await getActionsPermissions({
+                  token,
+                  owner: forkOwner,
+                  repo: forkRepoName,
+                });
+                if (actionsPerms.enabled === false) {
+                  await prisma.job.update({
+                    where: { id: jobId },
+                    data: {
+                      prBranch: safeFixBranch,
+                      issueSummary: issueSummary || null,
+                    },
+                  });
+                  await saveCIResult(jobId, {
+                    ciState: CI_STATES.NO_CI,
+                    ciPassed: false,
+                    reason: actionsPerms.instructions,
+                    finalSha: commitSha,
+                  });
+                  throw new Error(actionsPerms.instructions);
+                }
 
                 const fileList = modifiedFiles.map((f) => `- \`${f.filePath}\`: ${f.description}`).join('\n');
 
-                const prTitle = isOssSolve
+                const upstreamPrTitle = isOssSolve
                   ? dbJob.issueNumber
                     ? `fix: resolve #${dbJob.issueNumber} — ${dbJob.issueTitle || 'Issue fix'}`
                     : `fix: ${dbJob.issueTitle || 'Open-source contribution fix'}`
-                  : `fix: AutoOps AI test fixes (${branch})`;
+                  : `fix: AutoOps AI test fixes (${safeBranch})`;
 
-                const prBody = isOssSolve
+                const upstreamPrBody = isOssSolve
                   ? [
                       dbJob.issueNumber ? `Closes #${dbJob.issueNumber}` : '',
                       '## Issue Explanation & Resolution',
@@ -683,19 +1276,34 @@ const jobWorker = new Worker(
                       .join('\n\n')
                   : `Automated test fixes generated by AutoOps AI for job \`${jobId}\`.\n\n### Modified Files\n${fileList}`;
 
+                // Item 21: ALWAYS open the PR inside the user's fork FIRST so pull_request workflows run on the fork!
+                const forkPrTitle = hasDistinctUpstream
+                  ? `[Fork CI Check] ${upstreamPrTitle}`
+                  : upstreamPrTitle;
+                const forkPrBody = hasDistinctUpstream
+                  ? [
+                      `Fork CI verification PR for \`${dbJob.upstreamFullName}\`${dbJob.issueNumber ? ` (issue #${dbJob.issueNumber})` : ''}.`,
+                      'Once GitHub Actions pass on this fork, you will be asked to confirm before opening the upstream PR.',
+                      '## Resolution Summary',
+                      issueSummary || `Resolved issue: ${dbJob.issueTitle || 'Reported issue'}.`,
+                      '## Modified Files',
+                      fileList,
+                    ].join('\n\n')
+                  : upstreamPrBody;
+
                 await appendJobLog(
                   jobId,
-                  `Opening Pull Request on ${prOwner}/${prRepoName} (${prHead} -> ${prBase})...`
+                  `Opening Pull Request on ${forkOwner}/${forkRepoName} (${safeFixBranch} -> ${safeBranch}) to trigger GitHub CI...`
                 );
 
-                const pr = await createPullRequest({
+                const forkPr = await createPullRequest({
                   token,
-                  owner: prOwner,
-                  repo: prRepoName,
-                  title: prTitle,
-                  body: prBody,
-                  head: prHead,
-                  base: prBase,
+                  owner: forkOwner,
+                  repo: forkRepoName,
+                  title: forkPrTitle,
+                  body: forkPrBody,
+                  head: safeFixBranch,
+                  base: safeBranch,
                 });
 
                 await prisma.aIFix.updateMany({
@@ -703,84 +1311,75 @@ const jobWorker = new Worker(
                   data: { commitSha },
                 });
 
-                let issueCommentUrl = null;
-
-                // Post a comment in the GitHub issue's comment section if requested
-                if (isOssSolve && dbJob.autoCommentIssue && dbJob.issueNumber) {
-                  const issueRepoFull = dbJob.upstreamFullName || repo.fullName;
-                  const [issueOwner, issueRepoName] = issueRepoFull.split('/');
-
-                  const commentBody = [
-                    `Hi! I investigated this issue and opened a Pull Request with a fix: ${pr.html_url}`,
-                    '',
-                    '### What the Issue Was & How It Was Solved',
-                    issueSummary || `Resolved **${dbJob.issueTitle || `Issue #${dbJob.issueNumber}`}**.`,
-                    '',
-                    '### Files Updated',
-                    fileList,
-                  ].join('\n');
-
-                  try {
-                    await appendJobLog(
-                      jobId,
-                      `Posting resolution comment on ${issueRepoFull}#${dbJob.issueNumber}...`
-                    );
-                    const comment = await createIssueComment({
-                      token,
-                      owner: issueOwner,
-                      repo: issueRepoName,
-                      issueNumber: dbJob.issueNumber,
-                      body: commentBody,
-                    });
-                    issueCommentUrl = comment.html_url;
-                    await appendJobLog(jobId, `Posted issue comment: ${issueCommentUrl}`, 'success');
-                  } catch (commentErr) {
-                    await appendJobLog(
-                      jobId,
-                      `Warning: PR created, but could not comment on issue #${dbJob.issueNumber} (${commentErr?.response?.data?.message || commentErr.message})`,
-                      'warning'
-                    );
-                  }
-                }
+                const commentBodyTemplate = [
+                  `Hi! I investigated this issue and opened a Pull Request with a verified fix: {{PR_URL}}`,
+                  '',
+                  '### What the Issue Was & How It Was Solved',
+                  issueSummary || `Resolved **${dbJob.issueTitle || `Issue #${dbJob.issueNumber}`}**.`,
+                  '',
+                  '### Files Updated',
+                  fileList,
+                ].join('\n');
 
                 await prisma.job.update({
                   where: { id: jobId },
                   data: {
-                    prUrl: pr.html_url,
-                    prNumber: pr.number,
-                    prBranch: fixBranch,
+                    prUrl: forkPr.html_url,
+                    prNumber: forkPr.number,
+                    prBranch: safeFixBranch,
                     issueSummary: issueSummary || null,
-                    issueCommentUrl,
+                    status: 'CI_RUNNING',
                   },
                 });
 
-                await appendJobLog(jobId, `Pull Request created: ${pr.html_url}`, 'success');
-
-                // Post-PR Closed-Loop CI Watch & Auto-Fix (up to 5 rounds):
-                // Monitor GitHub Actions / Check Runs on the PR; if CI fails, diagnose logs,
-                // fix the code, commit & push to the same PR branch, and re-check CI until green or limit (5) reached.
-                await watchAndFixPullRequestCI({
-                  sandbox,
-                  recreateSandbox: recreateSandboxForBranch,
+                await appendJobLog(
                   jobId,
-                  token,
-                  prOwner,
-                  prRepoName,
-                  prNumber: pr.number,
-                  prUrl: pr.html_url,
-                  fixBranch,
-                  initialSha: commitSha,
+                  `Pull Request created on ${forkOwner}/${forkRepoName}: ${forkPr.html_url}. Scheduling non-blocking GitHub CI watch...`,
+                  'success'
+                );
+
+                // Item 21 & 27: Persist CI watch state in Redis (crash recovery) and hand off to delayed 'poll-ci' job!
+                const [upOwner, upRepo] = hasDistinctUpstream ? dbJob.upstreamFullName.split('/') : [null, null];
+                const ciState = {
+                  jobId,
+                  repositoryId,
+                  branch: safeBranch,
+                  prOwner: forkOwner,
+                  prRepoName: forkRepoName,
+                  prNumber: forkPr.number,
+                  prUrl: forkPr.html_url,
+                  fixBranch: safeFixBranch,
                   baseSha,
-                  repoInfo: {
-                    fullName: repo.fullName,
-                    upstreamFullName: dbJob.upstreamFullName || repo.fullName,
-                    cloneUrl: cleanCloneUrl,
-                    isPrivate: Boolean(repo.isPrivate),
-                  },
-                  previousInteractionId: solverInteractionId,
-                  environmentId: solverEnvironmentId,
+                  currentSha: commitSha,
                   testCmd,
-                  verifyFn,
+                  isOssSolve,
+                  hasDistinctUpstream,
+                  upstreamDraft: hasDistinctUpstream
+                    ? {
+                        ciPassed: false,
+                        upstreamFullName: dbJob.upstreamFullName,
+                        upstreamOwner: upOwner,
+                        upstreamRepoName: upRepo,
+                        head: `${forkOwner}:${safeFixBranch}`,
+                        base: dbJob.upstreamDefaultBranch || safeBranch,
+                        title: upstreamPrTitle,
+                        body: upstreamPrBody,
+                        autoCommentIssue: Boolean(dbJob.autoCommentIssue && dbJob.issueNumber),
+                        issueNumber: dbJob.issueNumber || null,
+                        issueCommentBodyTemplate: commentBodyTemplate,
+                        forkPrUrl: forkPr.html_url,
+                        forkPrNumber: forkPr.number,
+                      }
+                    : null,
+                  ownRepoIssueComment:
+                    !hasDistinctUpstream && isOssSolve && dbJob.autoCommentIssue && dbJob.issueNumber
+                      ? {
+                          owner: forkOwner,
+                          repo: forkRepoName,
+                          issueNumber: dbJob.issueNumber,
+                          body: commentBodyTemplate.replace('{{PR_URL}}', forkPr.html_url),
+                        }
+                      : null,
                   issueContext: isOssSolve
                     ? {
                         upstreamFullName: dbJob.upstreamFullName || repo.fullName,
@@ -789,9 +1388,22 @@ const jobWorker = new Worker(
                         issueBody: dbJob.issueBody,
                       }
                     : null,
+                  solverInteractionId,
+                  solverEnvironmentId,
                   attemptOffset: latestAttemptNumber,
-                  log: (msg, level) => appendJobLog(jobId, msg, level),
-                });
+                  roundsUsed: 0,
+                  seenFingerprints: [],
+                  rerunRunIds: [],
+                  startedAtMs: Date.now(),
+                };
+
+                await saveCIState(jobId, ciState);
+                await jobQueue.add(
+                  'poll-ci',
+                  { jobId, state: ciState },
+                  { delay: 15000, jobId: `poll-ci-${jobId}-init-${Date.now()}` }
+                );
+                handedOffToCIPoll = true;
               } else {
                 const pushErr = redactSecrets(pushRes.stderr || pushRes.stdout || 'Unknown git push error', [token]);
                 await appendJobLog(jobId, `Failed to push fix branch: ${pushErr}`, 'error');
@@ -813,7 +1425,9 @@ const jobWorker = new Worker(
             });
           }
 
-          await appendJobLog(jobId, 'Tests passed! Job completed successfully.', 'success');
+          if (!handedOffToCIPoll) {
+            await appendJobLog(jobId, 'Local verification passed! Job completed.', 'success');
+          }
         }
       } finally {
         clearInterval(sandboxHeartbeat);
@@ -822,6 +1436,11 @@ const jobWorker = new Worker(
         } catch (killErr) {
           console.warn(`[JobWorker] Sandbox cleanup warning for ${jobId}: ${killErr.message}`);
         }
+      }
+
+      if (handedOffToCIPoll) {
+        console.log(`[JobWorker] Job ${jobId} handed off to non-blocking poll-ci queue; worker slot released.`);
+        return;
       }
 
       await prisma.job.update({
@@ -844,6 +1463,7 @@ const jobWorker = new Worker(
   },
   {
     connection: redisConnection,
+    concurrency: WORKER_CONCURRENCY,
     lockDuration: 180000,
     stalledInterval: 60000,
   }
@@ -857,4 +1477,4 @@ jobWorker.on('failed', (job, err) => {
   console.error(`[JobWorker] Job ${job.id} failed: ${err.message}`);
 });
 
-module.exports = { jobWorker, detectProjectCommands, appendJobLog, slugify };
+module.exports = { jobWorker, handleCIPollJob, detectProjectCommands, appendJobLog, slugify };

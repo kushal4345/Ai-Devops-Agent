@@ -1,5 +1,6 @@
 const prisma = require('../utils/prismaClient');
 const { jobQueue, redisConnection } = require('../workers/jobQueue');
+const { createPullRequest, createIssueComment } = require('../services/githubService');
 
 const VALID_JOB_TYPES = ['CI_FIX', 'OSS_SOLVE_ISSUE', 'OSS_FIND_ISSUE'];
 
@@ -150,6 +151,8 @@ const getJobStatus = async (req, res) => {
     }
 
     let logs = [];
+    let ciResult = null;
+    let upstreamDraft = null;
     try {
       const rawLogs = await redisConnection.lrange(`job:${jobId}:logs`, 0, -1);
       logs = rawLogs.map((entry) => {
@@ -159,6 +162,22 @@ const getJobStatus = async (req, res) => {
           return { timestamp: null, level: 'info', message: entry };
         }
       });
+      if (typeof redisConnection.get === 'function') {
+        const [rawCiResult, rawDraft] = await Promise.all([
+          redisConnection.get(`job:${jobId}:ci_result`),
+          redisConnection.get(`job:${jobId}:upstream_draft`),
+        ]);
+        if (rawCiResult) {
+          try {
+            ciResult = JSON.parse(rawCiResult);
+          } catch {}
+        }
+        if (rawDraft) {
+          try {
+            upstreamDraft = JSON.parse(rawDraft);
+          } catch {}
+        }
+      }
     } catch (redisErr) {
       console.error('[JobController] Failed to read Redis logs:', redisErr.message);
     }
@@ -171,7 +190,7 @@ const getJobStatus = async (req, res) => {
         }))
       : [];
 
-    return res.json({ ...job, ciRuns: serializedCiRuns, logs });
+    return res.json({ ...job, ciRuns: serializedCiRuns, logs, ciResult, upstreamDraft });
   } catch (err) {
     console.error('[JobController] Error fetching job status:', err);
     return res.status(500).json({ error: 'Failed to fetch job status.' });
@@ -257,4 +276,118 @@ const rerunJob = async (req, res) => {
   }
 };
 
-module.exports = { createJob, getJobStatus, getUserJobs, rerunJob };
+// POST /api/jobs/:jobId/publish-upstream
+// Item 21: Explicitly confirm and publish an upstream PR (and optional upstream issue comment)
+// ONLY after fork CI has passed and the user approves.
+const publishUpstream = async (req, res) => {
+  const { jobId } = req.params;
+  const userId = req.user.userId;
+  const { title, body, postIssueComment } = req.body || {};
+
+  try {
+    const job = await prisma.job.findFirst({
+      where: { id: jobId, userId },
+      include: { repository: true },
+    });
+
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found.' });
+    }
+
+    const rawDraft =
+      typeof redisConnection.get === 'function'
+        ? await redisConnection.get(`job:${jobId}:upstream_draft`)
+        : null;
+    if (!rawDraft) {
+      return res.status(404).json({
+        error: 'No pending upstream PR draft found. Wait for fork CI to pass first.',
+      });
+    }
+
+    const draft = JSON.parse(rawDraft);
+    if (!draft.ciPassed) {
+      return res.status(400).json({
+        error: 'Fork CI has not passed yet — cannot publish upstream PR.',
+      });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { githubAccessToken: true },
+    });
+    const token = user?.githubAccessToken;
+    if (!token) {
+      return res.status(400).json({ error: 'GitHub access token not found for this user.' });
+    }
+
+    const pr = await createPullRequest({
+      token,
+      owner: draft.upstreamOwner,
+      repo: draft.upstreamRepoName,
+      title: title || draft.title,
+      body: body || draft.body,
+      head: draft.head,
+      base: draft.base,
+    });
+
+    let issueCommentUrl = null;
+    const shouldComment =
+      postIssueComment !== undefined ? Boolean(postIssueComment) : Boolean(draft.autoCommentIssue);
+
+    if (shouldComment && draft.issueNumber) {
+      const commentBody = (draft.issueCommentBodyTemplate || `Opened PR: {{PR_URL}}`).replace(
+        '{{PR_URL}}',
+        pr.html_url
+      );
+      try {
+        const comment = await createIssueComment({
+          token,
+          owner: draft.upstreamOwner,
+          repo: draft.upstreamRepoName,
+          issueNumber: draft.issueNumber,
+          body: commentBody,
+        });
+        issueCommentUrl = comment.html_url;
+      } catch (commentErr) {
+        console.warn(`[JobController] Upstream PR opened, but issue comment failed: ${commentErr.message}`);
+      }
+    }
+
+    await prisma.job.update({
+      where: { id: jobId },
+      data: {
+        prUrl: pr.html_url,
+        prNumber: pr.number,
+        issueCommentUrl: issueCommentUrl || job.issueCommentUrl,
+      },
+    });
+
+    if (typeof redisConnection.del === 'function') {
+      await redisConnection.del(`job:${jobId}:upstream_draft`);
+    }
+    if (typeof redisConnection.rpush === 'function') {
+      await redisConnection.rpush(
+        `job:${jobId}:logs`,
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'success',
+          message: `User confirmed upstream submission — opened upstream PR ${pr.html_url}${issueCommentUrl ? ` and posted issue comment ${issueCommentUrl}` : ''}.`,
+        })
+      );
+    }
+
+    return res.status(201).json({
+      message: 'Upstream Pull Request published successfully!',
+      prUrl: pr.html_url,
+      prNumber: pr.number,
+      issueCommentUrl,
+    });
+  } catch (err) {
+    console.error('[JobController] Error publishing upstream PR:', err);
+    return res.status(500).json({
+      error: err?.response?.data?.message || 'Failed to publish upstream Pull Request.',
+    });
+  }
+};
+
+module.exports = { createJob, getJobStatus, getUserJobs, rerunJob, publishUpstream };
