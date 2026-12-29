@@ -79,7 +79,7 @@ describe('compactMessages', () => {
       new HumanMessage('Solve issue #10'),
       new AIMessage({
         content: '',
-        tool_calls: [{ id: 'tc1', name: 'read_file', args: { path: 'src/a.js', startLine: 1, endLine: 120 } }],
+        tool_calls: [{ id: 'tc1', name: 'read_file', args: { path: 'src/a.js', startLine: 1, endLine: 100 } }],
       }),
       new ToolMessage({ tool_call_id: 'tc1', name: 'read_file', content: hugeBody }),
       new AIMessage({
@@ -89,24 +89,34 @@ describe('compactMessages', () => {
       new ToolMessage({ tool_call_id: 'tc2', name: 'search_code', content: 'src/b.js:12:foo()' }),
       new AIMessage({
         content: '',
-        tool_calls: [{ id: 'tc3', name: 'read_file', args: { path: 'src/b.js', startLine: 1, endLine: 40 } }],
+        tool_calls: [{ id: 'tc3', name: 'search_code', args: { pattern: 'bar' } }],
       }),
-      new ToolMessage({ tool_call_id: 'tc3', name: 'read_file', content: 'latest file content here' }),
+      new ToolMessage({ tool_call_id: 'tc3', name: 'search_code', content: 'src/c.js:14:bar()' }),
+      new AIMessage({
+        content: '',
+        tool_calls: [{ id: 'tc4', name: 'search_code', args: { pattern: 'baz' } }],
+      }),
+      new ToolMessage({ tool_call_id: 'tc4', name: 'search_code', content: 'src/d.js:18:baz()' }),
+      new AIMessage({
+        content: '',
+        tool_calls: [{ id: 'tc5', name: 'read_file', args: { path: 'src/b.js', startLine: 1, endLine: 40 } }],
+      }),
+      new ToolMessage({ tool_call_id: 'tc5', name: 'read_file', content: 'latest file content here' }),
     ];
 
     const compacted = compactMessages(sys, messages, 5000);
-    // System + Human + 3 turns (6 messages) = 8 messages
-    expect(compacted).toHaveLength(8);
-    // Earlier bulky ToolMessage (index 3) should be compacted into a short stub
+    // System + Human + 5 turns (10 messages) = 12 messages
+    expect(compacted).toHaveLength(12);
+    // Turn 1 bulky ToolMessage (index 3) should be compacted into a short stub
     expect(compacted[3].content).toContain('[Earlier read_file output compacted');
     expect(compacted[3].content.length).toBeLessThan(260);
-    // Latest ToolMessage (index 7) stays intact in full
-    expect(compacted[7].content).toBe('latest file content here');
+    // Latest ToolMessage (last item) stays intact in full
+    expect(compacted[compacted.length - 1].content).toBe('latest file content here');
   });
 });
 
 describe('createGroqModelPool', () => {
-  test('immediately fails over across Groq models on 429 without blocking', async () => {
+  test('immediately fails over across Groq models on 429 and 400 output_parse_failed without blocking', async () => {
     const calls = [];
     const pool = createGroqModelPool({
       models: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'],
@@ -119,8 +129,8 @@ describe('createGroqModelPool', () => {
             throw err;
           }
           if (modelName === 'openai/gpt-oss-120b') {
-            const err = new Error('429 rate_limit_exceeded: try again in 12s');
-            err.status = 429;
+            const err = new Error('400 {"error":{"code":"output_parse_failed","failed_generation":""}}');
+            err.status = 400;
             throw err;
           }
           return new AIMessage('Fixed on fallback model!');
@@ -134,7 +144,7 @@ describe('createGroqModelPool', () => {
 
     expect(calls).toEqual(['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b']);
     expect(res.content).toBe('Fixed on fallback model!');
-    // Must switch instantaneously without sleeping 14s
+    // Must switch instantaneously without sleeping
     expect(elapsed).toBeLessThan(1000);
     expect(DEFAULT_GROQ_MODELS).toContain('openai/gpt-oss-120b');
   });
