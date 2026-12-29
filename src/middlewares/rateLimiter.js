@@ -1,4 +1,5 @@
 const rateLimit = require('express-rate-limit');
+const { ipKeyGenerator } = rateLimit;
 const { RedisStore } = require('rate-limit-redis');
 const Redis = require('ioredis');
 
@@ -23,6 +24,7 @@ const authLimiter = rateLimit({
   
   // 2. Save the IP addresses directly into Redis.
   store: new RedisStore({
+    prefix: 'rl:auth:',
     sendCommand: (...args) => redisClient.call(...args),
   }),
 });
@@ -39,14 +41,14 @@ const userApiLimiter = rateLimit({
   
   // 3. Save data into Redis.
   store: new RedisStore({
+    prefix: 'rl:api:',
     sendCommand: (...args) => redisClient.call(...args),
   }),
 
   // 4. Look at the logged-in User's ID instead of the IP.
   keyGenerator: (req) => {
-    if (req.user) return req.user.userId;
-    // Fallback if user is not logged in, using a safe format to avoid IPv6 warnings
-    return req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+    if (req.user) return `user:${req.user.userId}`;
+    return ipKeyGenerator(req.ip || req.socket?.remoteAddress || '127.0.0.1');
   }
 });
 

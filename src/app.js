@@ -9,6 +9,9 @@ const jobRoutes = require('./routes/jobs');
 
 const app = express();
 
+// Trust first reverse proxy hop (Render / Vercel / Nginx) so req.ip and express-rate-limit read X-Forwarded-For safely
+app.set('trust proxy', 1);
+
 // Middlewares
 app.use(cors({
     origin: process.env.FRONTEND_URL || 'http://localhost:3000',
