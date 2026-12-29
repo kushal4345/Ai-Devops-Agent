@@ -1240,6 +1240,23 @@ const jobWorker = new Worker(
               const shaRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git rev-parse HEAD`);
               const commitSha = (shaRes.stdout || '').trim();
 
+              // When synced from upstream/<defaultBranch>, publish baseSha to a clean base ref on the fork
+              // so the fork CI PR always shares common history & has a clean diff even if the fork's default
+              // branch is stale or named differently (e.g. fork "gh-pages" vs upstream "main").
+              let forkPrBase = safeBranch;
+              if (syncInfo.syncedFromUpstream && baseSha) {
+                const candidateBaseBranch = validateGitRef(`autoops/base-${shortJobId}`);
+                const basePushRes = await runAuthenticatedGit(sandbox, {
+                  repoDir: REPO_DIR,
+                  args: ['push', 'origin', `${baseSha}:refs/heads/${candidateBaseBranch}`],
+                  token,
+                  runCmd: runSandboxCommand,
+                });
+                if (basePushRes.exitCode === 0) {
+                  forkPrBase = candidateBaseBranch;
+                }
+              }
+
               const pushRes = await runAuthenticatedGit(sandbox, {
                 repoDir: REPO_DIR,
                 args: ['push', 'origin', safeFixBranch],
@@ -1320,7 +1337,7 @@ const jobWorker = new Worker(
                 const ciStateTemplate = {
                   jobId,
                   repositoryId,
-                  branch: safeBranch,
+                  branch: forkPrBase,
                   prOwner: forkOwner,
                   prRepoName: forkRepoName,
                   fixBranch: safeFixBranch,
@@ -1336,7 +1353,7 @@ const jobWorker = new Worker(
                         upstreamOwner: upOwner,
                         upstreamRepoName: upRepo,
                         head: `${forkOwner}:${safeFixBranch}`,
-                        base: dbJob.upstreamDefaultBranch || safeBranch,
+                        base: dbJob.upstreamDefaultBranch || syncInfo.baseBranch || safeBranch,
                         title: upstreamPrTitle,
                         body: upstreamPrBody,
                         autoCommentIssue: Boolean(dbJob.autoCommentIssue && dbJob.issueNumber),
@@ -1385,7 +1402,7 @@ const jobWorker = new Worker(
                     forkRepoName,
                     forkFullName: repo.fullName,
                     head: safeFixBranch,
-                    base: safeBranch,
+                    base: forkPrBase,
                     commitSha,
                     baseSha,
                     title: forkPrTitle,
@@ -1441,7 +1458,7 @@ const jobWorker = new Worker(
 
                   await appendJobLog(
                     jobId,
-                    `Opening Pull Request on ${forkOwner}/${forkRepoName} (${safeFixBranch} -> ${safeBranch}) to trigger GitHub CI...`
+                    `Opening Pull Request on ${forkOwner}/${forkRepoName} (${safeFixBranch} -> ${forkPrBase}) to trigger GitHub CI...`
                   );
 
                   const forkPr = await createPullRequest({
@@ -1451,7 +1468,7 @@ const jobWorker = new Worker(
                     title: forkPrTitle,
                     body: forkPrBody,
                     head: safeFixBranch,
-                    base: safeBranch,
+                    base: forkPrBase,
                   });
 
                   await prisma.job.update({
