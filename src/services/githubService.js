@@ -46,36 +46,64 @@ const getUserProfile = async (accessToken) => {
   };
 };
 
-const githubHeaders = (token) => ({
-  Authorization: `Bearer ${token}`,
-  Accept: 'application/vnd.github.v3+json',
-});
-
-const getRepositoryDetails = async ({ token, owner, repo }) => {
-  const { data } = await axios.get(
-    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-    { headers: githubHeaders(token) }
-  );
-  return data;
+const githubHeaders = (token) => {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'AutoOps-AI',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
 };
 
-const getRepositoryIssues = async ({ token, owner, repo, state = 'open', page = 1, perPage = 30 }) => {
-  const { data } = await axios.get(
-    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`,
-    {
-      params: {
-        state,
-        sort: 'updated',
-        direction: 'desc',
-        per_page: perPage,
-        page,
-      },
-      headers: githubHeaders(token),
+const getRepositoryDetails = async ({ token, owner, repo }) => {
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  try {
+    const { data } = await axios.get(url, { headers: githubHeaders(token) });
+    return data;
+  } catch (error) {
+    // Public org repos with OAuth App Access Restrictions can return 403 when sent an OAuth token
+    if (token && error.response?.status === 403) {
+      const { data } = await axios.get(url, { headers: githubHeaders(null) });
+      return data;
     }
-  );
+    throw error;
+  }
+};
+
+const getRepositoryIssues = async ({ token, owner, repo, state = 'open', page = 1, perPage = 100 }) => {
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`;
+  const params = {
+    state,
+    sort: 'updated',
+    direction: 'desc',
+    per_page: perPage,
+    page,
+  };
+
+  let data;
+  try {
+    const res = await axios.get(url, { params, headers: githubHeaders(token) });
+    data = res.data;
+  } catch (error) {
+    const status = error.response?.status;
+    // 410 Gone means issues are disabled on this repository
+    if (status === 410) {
+      return [];
+    }
+    // 403 / 404 with OAuth token often means the upstream GitHub Org restricts OAuth Apps — retry public read
+    if (token && (status === 403 || status === 404)) {
+      const pubRes = await axios.get(url, { params, headers: githubHeaders(null) });
+      data = pubRes.data;
+    } else {
+      throw error;
+    }
+  }
 
   // GitHub's /issues endpoint includes pull requests — filter them out
-  return data.filter((item) => !item.pull_request);
+  return Array.isArray(data) ? data.filter((item) => !item.pull_request) : [];
 };
 
 const createPullRequest = async ({ token, owner, repo, title, body, head, base }) => {

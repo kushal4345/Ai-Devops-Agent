@@ -18,6 +18,7 @@ export const AuthProvider = ({ children }) => {
       const tokenFromUrl = urlParams.get('access_token');
 
       if (tokenFromUrl) {
+        apiClient.defaults.headers.common['Authorization'] = `Bearer ${tokenFromUrl}`;
         setAccessToken(tokenFromUrl);
         setIsAuthenticated(true);
         
@@ -34,6 +35,8 @@ export const AuthProvider = ({ children }) => {
       try {
         const res = await apiClient.post('/auth/refresh');
         if (res.data.accessToken) {
+          // Set Authorization header synchronously before mounting protected routes
+          apiClient.defaults.headers.common['Authorization'] = `Bearer ${res.data.accessToken}`;
           setAccessToken(res.data.accessToken);
           setIsAuthenticated(true);
         }

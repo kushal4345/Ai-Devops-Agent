@@ -227,6 +227,47 @@ describe('Backend API', () => {
     expect(res.body.issues[0].number).toBe(17);
   });
 
+  test('GET /api/github/repos/:owner/:repoName/upstream-issues falls back to source if parent has issues disabled', async () => {
+    githubService.getRepositoryDetails.mockResolvedValueOnce({
+      id: 300,
+      name: 'oss-repo',
+      full_name: 'forkuser/oss-repo',
+      default_branch: 'main',
+      html_url: 'https://github.com/forkuser/oss-repo',
+      fork: true,
+      owner: { login: 'forkuser' },
+      parent: {
+        id: 200,
+        name: 'oss-repo',
+        full_name: 'middle-fork/oss-repo',
+        default_branch: 'main',
+        html_url: 'https://github.com/middle-fork/oss-repo',
+        has_issues: false,
+        owner: { login: 'middle-fork' },
+      },
+      source: {
+        id: 100,
+        name: 'oss-repo',
+        full_name: 'root-org/oss-repo',
+        default_branch: 'main',
+        html_url: 'https://github.com/root-org/oss-repo',
+        has_issues: true,
+        open_issues_count: 10,
+        owner: { login: 'root-org' },
+      },
+    });
+
+    githubService.getRepositoryIssues.mockResolvedValueOnce([]);
+
+    const res = await request(app)
+      .get('/api/github/repos/forkuser/oss-repo/upstream-issues')
+      .set('Authorization', `Bearer ${validToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.upstream.fullName).toBe('root-org/oss-repo');
+    expect(res.body.issuesDisabled).toBe(false);
+  });
+
   test('POST /api/github/repos/:owner/:repoName/issues creates issue and updates job', async () => {
     githubService.createIssue.mockResolvedValueOnce({
       number: 99,

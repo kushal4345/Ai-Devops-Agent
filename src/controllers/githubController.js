@@ -186,18 +186,33 @@ const getUpstreamIssues = async (req, res) => {
       throw error;
     }
 
-    const targetRepo = repoDetails.fork && repoDetails.parent ? repoDetails.parent : repoDetails;
+    // Resolve the upstream repository where open issues live:
+    // Prefer immediate parent when issues are enabled; fall back to root source for fork-of-fork repos
+    let targetRepo = repoDetails;
+    if (repoDetails.fork) {
+      if (repoDetails.parent && repoDetails.parent.has_issues !== false) {
+        targetRepo = repoDetails.parent;
+      } else if (repoDetails.source && repoDetails.source.has_issues !== false) {
+        targetRepo = repoDetails.source;
+      } else if (repoDetails.parent) {
+        targetRepo = repoDetails.parent;
+      }
+    }
+
     const targetOwner = targetRepo.owner.login;
     const targetName = targetRepo.name;
+    const issuesDisabled = targetRepo.has_issues === false;
 
-    const rawIssues = await githubService.getRepositoryIssues({
-      token,
-      owner: targetOwner,
-      repo: targetName,
-      state: 'open',
-      page,
-      perPage: 30,
-    });
+    const rawIssues = issuesDisabled
+      ? []
+      : await githubService.getRepositoryIssues({
+          token,
+          owner: targetOwner,
+          repo: targetName,
+          state: 'open',
+          page,
+          perPage: 100,
+        });
 
     let sanitizedIssues = rawIssues.map((issue) => ({
       id: issue.id,
@@ -247,12 +262,20 @@ const getUpstreamIssues = async (req, res) => {
         description: targetRepo.description || '',
         openIssuesCount: targetRepo.open_issues_count || 0,
         stargazersCount: targetRepo.stargazers_count || 0,
+        hasIssues: !issuesDisabled,
       },
+      issuesDisabled,
       issues: sanitizedIssues,
     });
   } catch (error) {
-    console.error('Error fetching upstream issues:', error?.response?.data || error.message);
-    res.status(500).json({ error: 'Failed to fetch issues from upstream repository.' });
+    const status = error?.response?.status;
+    const ghMessage = error?.response?.data?.message;
+    console.error('Error fetching upstream issues:', status, ghMessage || error.message);
+    res.status(status && status >= 400 && status < 500 ? status : 500).json({
+      error: ghMessage
+        ? `GitHub API error (${status}): ${ghMessage}`
+        : 'Failed to fetch issues from upstream repository.',
+    });
   }
 };
 

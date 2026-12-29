@@ -135,19 +135,102 @@ export default function OpenSourceStudio({ initialRepo = null }) {
     setLoadingIssues(true);
     setIssuesError('');
     setSelectedIssue(null);
+
+    const owner = repo.owner || repo.fullName.split('/')[0];
+
     try {
-      const owner = repo.owner || repo.fullName.split('/')[0];
       const data = await getUpstreamIssues(owner, repo.name);
       setUpstreamMeta(data.upstream || null);
       setUpstreamIssues(data.issues || []);
+      if (data.issuesDisabled) {
+        setIssuesError(`GitHub Issues are disabled on ${data.upstream?.fullName || repo.fullName}.`);
+      }
       if (!data.fork?.isFork) {
         setTargetPrRepo('fork');
       } else {
         setTargetPrRepo('upstream');
       }
     } catch (err) {
-      console.error('Failed to load upstream issues:', err);
-      setIssuesError('Could not fetch issues from the upstream repository. You can still paste an issue description manually.');
+      console.error('Failed to load upstream issues via backend:', err);
+
+      // Fallback for public repositories (e.g., if backend is still deploying on Render or org restricts OAuth)
+      try {
+        const detailsRes = await fetch(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo.name)}`,
+          { headers: { Accept: 'application/vnd.github+json' } }
+        );
+
+        let targetFullName = repo.parent?.fullName || repo.fullName;
+        let resolvedUpstream = repo.parent || null;
+        let isFork = Boolean(repo.isFork);
+
+        if (detailsRes.ok) {
+          const det = await detailsRes.json();
+          isFork = Boolean(det.fork);
+          const target =
+            det.fork && det.parent && det.parent.has_issues !== false
+              ? det.parent
+              : det.fork && det.source && det.source.has_issues !== false
+                ? det.source
+                : det.parent || det;
+          targetFullName = target.full_name;
+          resolvedUpstream = {
+            id: target.id,
+            owner: target.owner?.login,
+            name: target.name,
+            fullName: target.full_name,
+            defaultBranch: target.default_branch,
+            url: target.html_url,
+            description: target.description || '',
+            openIssuesCount: target.open_issues_count || 0,
+            stargazersCount: target.stargazers_count || 0,
+          };
+        }
+
+        const [tOwner, tName] = targetFullName.split('/');
+        const pubRes = await fetch(
+          `https://api.github.com/repos/${encodeURIComponent(tOwner)}/${encodeURIComponent(tName)}/issues?state=open&sort=updated&direction=desc&per_page=100`,
+          { headers: { Accept: 'application/vnd.github+json' } }
+        );
+
+        if (pubRes.ok) {
+          const rawPub = await pubRes.json();
+          const sanitized = (Array.isArray(rawPub) ? rawPub : [])
+            .filter((item) => !item.pull_request)
+            .map((issue) => ({
+              id: issue.id,
+              number: issue.number,
+              title: issue.title,
+              body: issue.body || '',
+              state: issue.state,
+              url: issue.html_url,
+              author: issue.user?.login || 'unknown',
+              authorAvatar: issue.user?.avatar_url || null,
+              commentsCount: issue.comments || 0,
+              createdAt: issue.created_at,
+              updatedAt: issue.updated_at,
+              labels: (issue.labels || []).map((l) => ({
+                name: typeof l === 'string' ? l : l.name,
+                color: typeof l === 'string' ? '64748b' : l.color || '64748b',
+              })),
+            }));
+          setUpstreamMeta(resolvedUpstream);
+          setUpstreamIssues(sanitized);
+          setTargetPrRepo(isFork ? 'upstream' : 'fork');
+          return;
+        }
+      } catch (fallbackErr) {
+        console.warn('Public GitHub fallback also failed:', fallbackErr);
+      }
+
+      const backendMsg = err?.response?.data?.error;
+      const status = err?.response?.status;
+      const detail = backendMsg
+        ? backendMsg
+        : status === 404
+          ? 'Backend endpoint not found (Render may still be finishing deployment).'
+          : 'Could not fetch issues from the upstream repository.';
+      setIssuesError(`${detail} You can still paste an issue description manually.`);
       setUpstreamMeta(repo.parent || null);
       setUpstreamIssues([]);
     } finally {
