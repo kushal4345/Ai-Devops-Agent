@@ -599,11 +599,12 @@ const jobWorker = new Worker(
               data: { status: 'VERIFYING' },
             });
 
-            const slugPart = slugify(dbJob.issueTitle || '');
+            const slugPart = slugify(dbJob.issueTitle || '').slice(0, 24);
+            const shortJobId = jobId.slice(0, 6);
             const fixBranch = isOssSolve
               ? dbJob.issueNumber
-                ? `autoops/issue-${dbJob.issueNumber}${slugPart ? `-${slugPart}` : ''}`
-                : `autoops/oss-${slugPart || jobId.slice(0, 8)}`
+                ? `autoops/issue-${dbJob.issueNumber}${slugPart ? `-${slugPart}` : ''}-${shortJobId}`
+                : `autoops/oss-${slugPart ? `${slugPart}-` : ''}${shortJobId}`
               : `autoops/fix-${jobId.slice(0, 8)}`;
 
             await appendJobLog(jobId, `Creating branch "${fixBranch}", committing fixes, and pushing to ${repo.fullName}...`);
