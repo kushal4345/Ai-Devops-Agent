@@ -733,7 +733,20 @@ const jobWorker = new Worker(
 
                 await appendJobLog(jobId, `Pull Request created: ${pr.html_url}`, 'success');
               } else {
-                await appendJobLog(jobId, `Warning: Could not push fix branch (${pushRes.stderr})`, 'warning');
+                const pushErr = (pushRes.stderr || pushRes.stdout || 'Unknown git push error').replace(
+                  /x-access-token:[^@]+@/g,
+                  'x-access-token:***@'
+                );
+                await appendJobLog(jobId, `Failed to push fix branch: ${pushErr}`, 'error');
+                if (isOssSolve) {
+                  throw new Error(`Could not push fix branch to GitHub: ${pushErr.slice(0, 200)}`);
+                }
+              }
+            } else {
+              const commitErr = (commitRes.stderr || commitRes.stdout || 'nothing to commit').trim();
+              await appendJobLog(jobId, `Git commit skipped/failed: ${commitErr.slice(0, 250)}`, 'error');
+              if (isOssSolve) {
+                throw new Error(`No real code changes were committed (${commitErr.slice(0, 160)}) — PR was not created.`);
               }
             }
           } else if (issueSummary) {

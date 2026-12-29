@@ -1116,6 +1116,9 @@ const buildAgentGraph = ({
       reason: z.string().optional(),
     }),
     func: async ({ path, oldText, newText, reason }, _runManager, config) => {
+      if (oldText === newText) {
+        return "Error: newText is identical to oldText (no-op edit rejected). You MUST make an actual code change that implements the fix.";
+      }
       const sandbox = boundSandbox || config?.configurable?.sandbox;
       const modifiedFiles = boundModifiedFiles || config?.configurable?.modifiedFiles;
       const allModifiedFiles = boundAllModifiedFiles || config?.configurable?.allModifiedFiles;
@@ -1133,6 +1136,9 @@ const buildAgentGraph = ({
         return `Error: oldText matched ${occurrences} places in ${target}. Include 2-3 surrounding lines so the match is unique.`;
       }
       const updated = existing.replace(oldText, () => newText);
+      if (updated === existing) {
+        return "Error: File content did not change (no-op edit rejected). Apply a real code change.";
+      }
       await sandbox.files.write(target, updated);
       const relPath = target.replace(`${REPO_DIR}/`, "");
       if (modifiedFiles) {
@@ -1159,6 +1165,10 @@ const buildAgentGraph = ({
       const modifiedFiles = boundModifiedFiles || config?.configurable?.modifiedFiles;
       const allModifiedFiles = boundAllModifiedFiles || config?.configurable?.allModifiedFiles;
       const target = resolveRepoPath(path);
+      const existingRes = await runSandboxCommand(sandbox, `test -f "${target}" && cat "${target}"`);
+      if (existingRes.exitCode === 0 && (existingRes.stdout || "") === content) {
+        return "Error: File already has identical content (no-op write rejected). Make an actual code change.";
+      }
       await sandbox.files.write(target, content);
       const relPath = target.replace(`${REPO_DIR}/`, "");
       if (modifiedFiles) {
@@ -1305,12 +1315,22 @@ Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
     const logs = `${execution.stdout || ""}\n${execution.stderr || ""}`.trim();
     const testsPassed = execution.exitCode === 0;
     const totalModifiedCount = modifiedList.length;
-    const passed = isOssIssueMode ? testsPassed && totalModifiedCount > 0 : testsPassed;
+
+    // Anti-reward-hacking guard: verify real git changes exist on disk (not empty/reverted/no-op)
+    let hasRealGitChanges = totalModifiedCount > 0;
+    if (isOssIssueMode && testsPassed && totalModifiedCount > 0) {
+      const gitCheck = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git status --porcelain`);
+      if (gitCheck.exitCode === 0 && !(gitCheck.stdout || "").trim()) {
+        hasRealGitChanges = false;
+      }
+    }
+
+    const passed = isOssIssueMode ? testsPassed && hasRealGitChanges : testsPassed;
     const counts = parseTestCounts(logs, testsPassed);
 
-    if (isOssIssueMode && testsPassed && totalModifiedCount === 0) {
+    if (isOssIssueMode && testsPassed && !hasRealGitChanges) {
       await log(
-        `Verification attempt #${attemptNumber}: Checks pass, but no files were modified yet — prompting agent to implement the issue fix.`,
+        `Verification attempt #${attemptNumber}: Checks pass, but no real file changes exist in git diff yet — prompting agent to implement an actual code fix.`,
         "warning"
       );
     } else {
@@ -1321,8 +1341,9 @@ Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
     }
 
     if (onAttempt) {
-      const modified = config?.configurable?.modifiedFiles
-        ? Array.from(config.configurable.modifiedFiles.entries()).map(([filePath, description]) => ({
+      const modMap = boundModifiedFiles || config?.configurable?.modifiedFiles;
+      const modified = modMap
+        ? Array.from(modMap.entries()).map(([filePath, description]) => ({
             filePath,
             description,
           }))
@@ -1335,14 +1356,14 @@ Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
         counts,
         modifiedFiles: modified,
       });
-      if (config?.configurable?.modifiedFiles) {
-        config.configurable.modifiedFiles.clear();
+      if (modMap) {
+        modMap.clear();
       }
     }
 
     const feedbackMsg =
-      isOssIssueMode && testsPassed && totalModifiedCount === 0
-        ? "No files have been modified yet. Use search_code, read_file, and edit_file to implement the fix for the issue before stopping."
+      isOssIssueMode && testsPassed && !hasRealGitChanges
+        ? "No real code changes exist in git diff yet. Use read_file and edit_file with actual code modifications to implement the fix before stopping."
         : `Verification failed (Attempt ${attemptNumber}, cmd: ${effectiveCmd}). Tail of logs:\n${logs.slice(-1400)}`;
 
     return {

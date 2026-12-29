@@ -527,4 +527,61 @@ describe('runAgent end-to-end ToolNode execution', () => {
     expect(toolNamesPerStep[10]).not.toContain('find_files');
     expect(toolNamesPerStep[10]).toContain('edit_file');
   });
+
+  test('rejects no-op edit_file calls (oldText === newText) so agent cannot reward-hack verification', async () => {
+    const files = { '/home/user/repo/src/a.js': 'const a = 1;\n' };
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes('cat ')) return { exitCode: 0, stdout: files['/home/user/repo/src/a.js'], stderr: '' };
+          if (cmd.includes('git status --porcelain')) {
+            return { exitCode: 0, stdout: files['/home/user/repo/src/a.js'] !== 'const a = 1;\n' ? ' M src/a.js' : '', stderr: '' };
+          }
+          return { exitCode: 0, stdout: 'src/a.js | 2 +-', stderr: '' };
+        },
+      },
+      files: {
+        write: async (p, content) => {
+          files[p] = content;
+        },
+      },
+    };
+
+    let turn = 0;
+    let noopErrorMsg = '';
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-3.6-flash', provider: 'gemini', model: 'gemini-3.6-flash', maxInputTokens: 28000 }],
+      primaryBudget: 28000,
+      invoke: async ({ messages }) => {
+        turn++;
+        if (turn === 1) {
+          // Attempt a no-op edit
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'n1', name: 'edit_file', args: { path: 'src/a.js', oldText: 'const a = 1;', newText: 'const a = 1;', reason: 'no-op' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 2) {
+          noopErrorMsg = String(messages[messages.length - 1].content);
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'src/a.js', oldText: 'const a = 1;', newText: 'const a = 2;', reason: 'real fix' }, type: 'tool_call' }],
+          });
+        }
+        return new AIMessage('Applied real fix.');
+      },
+    };
+
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'git diff --stat',
+      initialLogs: 'Monorepo',
+      modelPool: mockPool,
+      issueContext: { upstreamFullName: 'org/repo', issueNumber: 2, issueTitle: 'Fix a', issueBody: 'Set a = 2' },
+    });
+
+    expect(noopErrorMsg).toContain('no-op edit rejected');
+    expect(res.isFixed).toBe(true);
+    expect(res.modifiedFiles).toEqual([{ filePath: 'src/a.js', description: 'real fix' }]);
+    expect(files['/home/user/repo/src/a.js']).toBe('const a = 2;\n');
+  });
 });
