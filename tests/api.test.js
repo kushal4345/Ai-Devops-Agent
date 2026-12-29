@@ -309,4 +309,65 @@ describe('Backend API', () => {
     expect(res.body.number).toBe(99);
     expect(prisma.job.update).toHaveBeenCalled();
   });
+
+  test('POST /api/jobs/:jobId/rerun returns 404 when job does not exist', async () => {
+    prisma.job.findFirst.mockResolvedValueOnce(null);
+
+    const res = await request(app)
+      .post('/api/jobs/nonexistent-job/rerun')
+      .set('Authorization', `Bearer ${validToken}`);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toMatch(/not found/i);
+  });
+
+  test('POST /api/jobs/:jobId/rerun clones original job config and queues a fresh run', async () => {
+    prisma.job.findFirst.mockResolvedValueOnce({
+      id: 'job-old-1',
+      userId: 'user-1',
+      repositoryId: 'repo-1',
+      branch: 'preview',
+      jobType: 'OSS_SOLVE_ISSUE',
+      upstreamFullName: 'makeplane/plane',
+      upstreamDefaultBranch: 'preview',
+      targetPrRepo: 'upstream',
+      autoCommentIssue: true,
+      autoCreateIssue: false,
+      auditFocus: null,
+      issueNumber: 2733,
+      issueTitle: '[bug]: Unable to transfer or update a task to another project',
+      issueBody: 'Steps to reproduce...',
+      issueUrl: 'https://github.com/makeplane/plane/issues/2733',
+      repository: { id: 'repo-1', fullName: 'kushal4345/plane' },
+    });
+
+    prisma.job.create.mockResolvedValueOnce({
+      id: 'job-rerun-2',
+      jobType: 'OSS_SOLVE_ISSUE',
+      status: 'QUEUED',
+    });
+
+    const res = await request(app)
+      .post('/api/jobs/job-old-1/rerun')
+      .set('Authorization', `Bearer ${validToken}`);
+
+    expect(res.status).toBe(201);
+    expect(res.body.jobId).toBe('job-rerun-2');
+    expect(res.body.rerunOfJobId).toBe('job-old-1');
+    expect(res.body.status).toBe('QUEUED');
+    expect(prisma.job.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          userId: 'user-1',
+          repositoryId: 'repo-1',
+          branch: 'preview',
+          jobType: 'OSS_SOLVE_ISSUE',
+          status: 'QUEUED',
+          upstreamFullName: 'makeplane/plane',
+          issueNumber: 2733,
+          issueTitle: '[bug]: Unable to transfer or update a task to another project',
+        }),
+      })
+    );
+  });
 });

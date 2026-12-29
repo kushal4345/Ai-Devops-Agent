@@ -38,3 +38,12 @@ export const getJobStatus = async (jobId) => {
   const response = await apiClient.get(`/jobs/${jobId}`);
   return response.data;
 };
+
+/**
+ * Re-run an existing job with the exact same configuration
+ * @param {string} jobId
+ */
+export const rerunJob = async (jobId) => {
+  const response = await apiClient.post(`/jobs/${jobId}/rerun`);
+  return response.data;
+};

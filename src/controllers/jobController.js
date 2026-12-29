@@ -199,4 +199,62 @@ const getUserJobs = async (req, res) => {
   }
 };
 
-module.exports = { createJob, getJobStatus, getUserJobs };
+// POST /api/jobs/:jobId/rerun
+// Clone an existing job's full configuration into a fresh QUEUED pipeline run
+const rerunJob = async (req, res) => {
+  const { jobId } = req.params;
+  const userId = req.user.userId;
+
+  try {
+    const original = await prisma.job.findFirst({
+      where: { id: jobId, userId },
+      include: { repository: true },
+    });
+
+    if (!original) {
+      return res.status(404).json({ error: 'Job not found.' });
+    }
+
+    const newJob = await prisma.job.create({
+      data: {
+        userId,
+        repositoryId: original.repositoryId,
+        branch: original.branch,
+        jobType: original.jobType || 'CI_FIX',
+        status: 'QUEUED',
+        upstreamFullName: original.upstreamFullName || null,
+        upstreamDefaultBranch: original.upstreamDefaultBranch || null,
+        targetPrRepo: original.targetPrRepo || 'upstream',
+        autoCommentIssue: Boolean(original.autoCommentIssue),
+        autoCreateIssue: Boolean(original.autoCreateIssue),
+        auditFocus: original.auditFocus || null,
+        issueNumber: original.issueNumber ?? null,
+        issueTitle: original.issueTitle || null,
+        issueBody: original.issueBody || null,
+        issueUrl: original.issueUrl || null,
+      },
+    });
+
+    console.log(`[JobController] Re-run Job ${newJob.id} (${newJob.jobType}) cloned from ${original.id}`);
+
+    await jobQueue.add('process-repo-job', {
+      jobId: newJob.id,
+      repositoryId: original.repositoryId,
+      branch: original.branch,
+      jobType: newJob.jobType,
+    });
+
+    return res.status(201).json({
+      message: 'Pipeline re-run queued successfully!',
+      jobId: newJob.id,
+      rerunOfJobId: original.id,
+      jobType: newJob.jobType,
+      status: newJob.status,
+    });
+  } catch (err) {
+    console.error('[JobController] Error re-running job:', err);
+    return res.status(500).json({ error: 'Failed to re-run pipeline.' });
+  }
+};
+
+module.exports = { createJob, getJobStatus, getUserJobs, rerunJob };

@@ -190,6 +190,65 @@
   border-color: rgba(229, 83, 83, 0.35);
 }
 
+.tracker-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.rerun-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  background: var(--studio-surface);
+  border: 1px solid var(--studio-border-hi);
+  border-radius: 9px;
+  padding: 0.42rem 0.88rem;
+  color: var(--studio-ink);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 600;
+  transition: all 0.16s ease;
+}
+
+.rerun-btn:hover:not(:disabled) {
+  border-color: var(--studio-accent);
+  color: var(--studio-accent-hi);
+  background: var(--studio-accent-soft);
+}
+
+.rerun-btn.primary {
+  background: var(--studio-accent);
+  border-color: var(--studio-accent);
+  color: #160c07;
+}
+
+.rerun-btn.primary:hover:not(:disabled) {
+  background: var(--studio-accent-hi);
+  border-color: var(--studio-accent-hi);
+  color: #160c07;
+}
+
+.rerun-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.rerun-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 8px;
+  background: var(--studio-crimson-soft);
+  border: 1px solid rgba(229, 83, 83, 0.35);
+  color: var(--studio-crimson);
+  font-size: 0.82rem;
+}
+
 /* ====================================================
    PIPELINE STEPPER
    ==================================================== */

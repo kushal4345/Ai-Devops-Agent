@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getJobStatus, createJob } from '../api/jobs';
+import { getJobStatus, createJob, rerunJob } from '../api/jobs';
 import { createGitHubIssue } from '../api/github';
 import {
   Terminal,
@@ -21,6 +21,7 @@ import {
   Pencil,
   Check,
   AlertTriangle,
+  RotateCcw,
 } from 'lucide-react';
 import './JobTracker.css';
 
@@ -70,7 +71,22 @@ export default function JobTracker() {
   const [editDrafts, setEditDrafts] = useState({});
   const [issueActionError, setIssueActionError] = useState('');
   const [raiseTargetOverride, setRaiseTargetOverride] = useState(null); // 'upstream' | 'fork'
+  const [rerunning, setRerunning] = useState(false);
+  const [rerunError, setRerunError] = useState('');
   const terminalRef = useRef(null);
+
+  // Reset local state cleanly when navigating to a new job (e.g. after clicking Re-run Pipeline)
+  useEffect(() => {
+    setJob(null);
+    setError('');
+    setRerunError('');
+    setIssueActionError('');
+    setEditingIdx(null);
+    setEditDrafts({});
+    setRaiseTargetOverride(null);
+  }, [jobId]);
+
+  const activeJobStatus = job && job.id === jobId ? job.status : null;
 
   // Poll for job updates every 2 seconds until terminal state
   useEffect(() => {
@@ -86,7 +102,7 @@ export default function JobTracker() {
 
     fetchJob();
     const interval = setInterval(() => {
-      if (job?.status !== 'SUCCESS' && job?.status !== 'FAILED' && job?.status !== 'CANCELLED') {
+      if (activeJobStatus !== 'SUCCESS' && activeJobStatus !== 'FAILED' && activeJobStatus !== 'CANCELLED') {
         fetchJob();
       }
     }, 2000);
@@ -95,7 +111,7 @@ export default function JobTracker() {
       active = false;
       clearInterval(interval);
     };
-  }, [jobId, job?.status]);
+  }, [jobId, activeJobStatus]);
 
   // Auto-scroll terminal to bottom
   useEffect(() => {
@@ -188,8 +204,22 @@ export default function JobTracker() {
     }
   };
 
+  const handleRerunPipeline = async () => {
+    if (!job || rerunning) return;
+    setRerunError('');
+    setRerunning(true);
+    try {
+      const data = await rerunJob(job.id);
+      navigate(`/jobs/${data.jobId}`);
+    } catch (err) {
+      setRerunError(err?.response?.data?.error || 'Failed to re-run pipeline. Please try again.');
+    } finally {
+      setRerunning(false);
+    }
+  };
+
   if (error) return <div className="job-error">{error}</div>;
-  if (!job) {
+  if (!job || job.id !== jobId) {
     return (
       <div className="job-loading">
         <Loader2 className="spinner" size={26} /> Loading pipeline...
@@ -267,10 +297,35 @@ export default function JobTracker() {
               </span>
               <h1>{headerTitle}</h1>
             </div>
-            <span className={`tracker-status-pill ${job.status.toLowerCase()}`}>
-              {job.status}
-            </span>
+            <div className="tracker-header-actions">
+              <button
+                type="button"
+                className={`rerun-btn ${isFailed ? 'primary' : ''}`}
+                onClick={handleRerunPipeline}
+                disabled={rerunning}
+                title="Re-run this exact pipeline configuration as a fresh run"
+              >
+                {rerunning ? (
+                  <>
+                    <Loader2 size={14} className="spinner" /> Re-running...
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw size={14} /> Re-run Pipeline
+                  </>
+                )}
+              </button>
+              <span className={`tracker-status-pill ${job.status.toLowerCase()}`}>
+                {job.status}
+              </span>
+            </div>
           </div>
+
+          {rerunError && (
+            <div className="rerun-error">
+              <AlertTriangle size={14} /> {rerunError}
+            </div>
+          )}
 
           <div className="tracker-meta-strip">
             <span>

@@ -16,7 +16,10 @@ router.post('/', jobController.createJob);
 // GET  /api/jobs        → Get all jobs for the logged-in user
 router.get('/', jobController.getUserJobs);
 
-// GET  /api/jobs/:jobId → Get the live status of a single job
+// GET  /api/jobs/:jobId       → Get the live status of a single job
 router.get('/:jobId', jobController.getJobStatus);
+
+// POST /api/jobs/:jobId/rerun → Re-run an existing job with the same configuration
+router.post('/:jobId/rerun', jobController.rerunJob);
 
 module.exports = router;

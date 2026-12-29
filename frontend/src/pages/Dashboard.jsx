@@ -16,11 +16,12 @@ import {
   Radar,
   Wrench,
   ExternalLink,
+  RotateCcw,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { getRepositories, getBranches } from '../api/github';
-import { createJob, getUserJobs } from '../api/jobs';
+import { createJob, getUserJobs, rerunJob } from '../api/jobs';
 import OpenSourceStudio from '../components/OpenSourceStudio';
 import './Dashboard.css';
 
@@ -88,6 +89,7 @@ export default function Dashboard() {
   const [selectedBranches, setSelectedBranches] = useState({});
   const [jobs, setJobs] = useState([]);
   const [loadingJobs, setLoadingJobs] = useState(false);
+  const [rerunningJobId, setRerunningJobId] = useState(null);
 
   const scrollContainerRef = useRef(null);
   const searchTimer = useRef(null);
@@ -194,6 +196,21 @@ export default function Dashboard() {
   const handleOpenInOss = (repo) => {
     setOssPreselectedRepo(repo);
     setActiveTab('opensource');
+  };
+
+  const handleRerunJob = async (e, id) => {
+    e.stopPropagation();
+    if (rerunningJobId) return;
+    setRerunningJobId(id);
+    try {
+      const data = await rerunJob(id);
+      navigate(`/jobs/${data.jobId}`);
+    } catch (err) {
+      console.error('Failed to re-run job:', err);
+      alert(err?.response?.data?.error || 'Failed to re-run pipeline. Please try again.');
+    } finally {
+      setRerunningJobId(null);
+    }
   };
 
   const headerCopy = {
@@ -336,6 +353,23 @@ export default function Dashboard() {
                         <span className={`job-status-pill ${job.status.toLowerCase()}`}>
                           {job.status}
                         </span>
+                        <button
+                          type="button"
+                          className="studio-ghost-btn"
+                          onClick={(e) => handleRerunJob(e, job.id)}
+                          disabled={rerunningJobId === job.id}
+                          title="Re-run this pipeline"
+                        >
+                          {rerunningJobId === job.id ? (
+                            <>
+                              <Loader size={13} className="spinner" /> Re-running...
+                            </>
+                          ) : (
+                            <>
+                              <RotateCcw size={13} /> Re-run
+                            </>
+                          )}
+                        </button>
                         <button
                           className="studio-ghost-btn"
                           onClick={(e) => {
