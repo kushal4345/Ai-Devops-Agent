@@ -1,26 +1,72 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getJobStatus } from '../api/jobs';
+import { getJobStatus, createJob } from '../api/jobs';
+import { createGitHubIssue } from '../api/github';
 import {
-  Activity,
-  ArrowLeft,
   Terminal,
+  ArrowLeft,
   CheckCircle,
   XCircle,
   Loader2,
   GitBranch,
+  GitPullRequest,
   FileCode2,
   FlaskConical,
+  MessageSquare,
+  ExternalLink,
+  CircleDot,
+  Wrench,
+  Radar,
+  Send,
+  Pencil,
+  Check,
+  AlertTriangle,
 } from 'lucide-react';
 import './JobTracker.css';
 
 const STAGES = ['QUEUED', 'CLONING', 'ANALYZING', 'TESTING', 'FIXING', 'VERIFYING', 'SUCCESS'];
+
+const STAGE_LABELS = {
+  CI_FIX: {
+    QUEUED: 'Queued',
+    CLONING: 'Cloning',
+    ANALYZING: 'Setup',
+    TESTING: 'Testing',
+    FIXING: 'AI Fixing',
+    VERIFYING: 'Push & PR',
+    SUCCESS: 'Done',
+  },
+  OSS_SOLVE_ISSUE: {
+    QUEUED: 'Queued',
+    CLONING: 'Cloning',
+    ANALYZING: 'Setup',
+    TESTING: 'Baseline',
+    FIXING: 'Solving',
+    VERIFYING: 'PR & Comment',
+    SUCCESS: 'Done',
+  },
+  OSS_FIND_ISSUE: {
+    QUEUED: 'Queued',
+    CLONING: 'Cloning',
+    ANALYZING: 'Setup',
+    TESTING: 'Baseline',
+    FIXING: 'Auditing',
+    VERIFYING: 'Publishing',
+    SUCCESS: 'Done',
+  },
+};
 
 export default function JobTracker() {
   const { jobId } = useParams();
   const navigate = useNavigate();
   const [job, setJob] = useState(null);
   const [error, setError] = useState('');
+  const [raisingIdx, setRaisingIdx] = useState(null);
+  const [solvingIdx, setSolvingIdx] = useState(null);
+  const [editingIdx, setEditingIdx] = useState(null);
+  const [editDrafts, setEditDrafts] = useState({});
+  const [issueActionError, setIssueActionError] = useState('');
+  const [raiseTargetOverride, setRaiseTargetOverride] = useState(null); // 'upstream' | 'fork'
   const terminalRef = useRef(null);
 
   // Poll for job updates every 2 seconds until terminal state
@@ -30,7 +76,7 @@ export default function JobTracker() {
       try {
         const data = await getJobStatus(jobId);
         if (active) setJob(data);
-      } catch (err) {
+      } catch {
         if (active) setError('Failed to fetch job status.');
       }
     };
@@ -55,57 +101,204 @@ export default function JobTracker() {
     }
   }, [job?.logs?.length, job?.status]);
 
+  const handleStartEdit = (idx, issue) => {
+    setEditingIdx(idx);
+    setEditDrafts((prev) => ({
+      ...prev,
+      [idx]: prev[idx] || { title: issue.title, body: issue.body },
+    }));
+  };
+
+  const handleRaiseDiscoveredIssue = async (idx, issue) => {
+    if (!job) return;
+    setIssueActionError('');
+    setRaisingIdx(idx);
+
+    const draft = editDrafts[idx] || { title: issue.title, body: issue.body };
+    const effectiveTarget = raiseTargetOverride || job.targetPrRepo || 'upstream';
+    const hasUpstream = Boolean(job.upstreamFullName && job.upstreamFullName !== job.repository?.fullName);
+    const targetFullName =
+      effectiveTarget === 'upstream' && hasUpstream ? job.upstreamFullName : job.repository?.fullName;
+    const [owner, repoName] = targetFullName.split('/');
+
+    try {
+      const created = await createGitHubIssue(owner, repoName, {
+        title: draft.title,
+        body: draft.body,
+        labels: issue.labels,
+        jobId: job.id,
+        issueIndex: idx,
+      });
+
+      setJob((prev) => {
+        if (!prev) return prev;
+        const updatedList = (prev.discoveredIssues || []).map((item, i) =>
+          i === idx
+            ? {
+                ...item,
+                title: draft.title,
+                body: draft.body,
+                raisedUrl: created.url,
+                raisedNumber: created.number,
+                raisedRepo: targetFullName,
+              }
+            : item
+        );
+        return {
+          ...prev,
+          discoveredIssues: updatedList,
+          issueUrl: prev.issueUrl || created.url,
+          issueNumber: prev.issueNumber || created.number,
+        };
+      });
+      setEditingIdx(null);
+    } catch (err) {
+      setIssueActionError(err?.response?.data?.error || 'Failed to raise issue on GitHub.');
+    } finally {
+      setRaisingIdx(null);
+    }
+  };
+
+  const handleSolveDiscoveredIssue = async (idx, issue) => {
+    if (!job?.repository) return;
+    setIssueActionError('');
+    setSolvingIdx(idx);
+
+    const draft = editDrafts[idx] || { title: issue.title, body: issue.body };
+    try {
+      const data = await createJob(job.repository, job.branch || job.repository.defaultBranch || 'main', {
+        jobType: 'OSS_SOLVE_ISSUE',
+        upstreamFullName: job.upstreamFullName || job.repository.fullName,
+        upstreamDefaultBranch: job.upstreamDefaultBranch || job.branch || 'main',
+        targetPrRepo: job.targetPrRepo || 'upstream',
+        autoCommentIssue: Boolean(issue.raisedNumber),
+        issueNumber: issue.raisedNumber || null,
+        issueTitle: draft.title,
+        issueBody: draft.body,
+        issueUrl: issue.raisedUrl || null,
+      });
+      navigate(`/jobs/${data.jobId}`);
+    } catch (err) {
+      setIssueActionError(err?.response?.data?.error || 'Failed to start solver job for this issue.');
+    } finally {
+      setSolvingIdx(null);
+    }
+  };
+
   if (error) return <div className="job-error">{error}</div>;
   if (!job) {
     return (
       <div className="job-loading">
-        <Loader2 className="spinner" size={32} /> Loading...
+        <Loader2 className="spinner" size={26} /> Loading pipeline...
       </div>
     );
   }
 
+  const jobType = job.jobType || 'CI_FIX';
+  const isOssSolve = jobType === 'OSS_SOLVE_ISSUE';
+  const isOssFind = jobType === 'OSS_FIND_ISSUE';
   const isFailed = job.status === 'FAILED' || job.status === 'CANCELLED';
   const currentStageIndex = STAGES.indexOf(job.status);
   const isTerminal = job.status === 'SUCCESS' || isFailed;
   const logs = Array.isArray(job.logs) ? job.logs : [];
   const attempts = Array.isArray(job.jobAttempts) ? job.jobAttempts : [];
+  const discoveredIssues = Array.isArray(job.discoveredIssues) ? job.discoveredIssues : [];
+  const labels = STAGE_LABELS[jobType] || STAGE_LABELS.CI_FIX;
+
+  const hasDistinctUpstream = Boolean(
+    job.upstreamFullName && job.repository?.fullName && job.upstreamFullName !== job.repository.fullName
+  );
+  const activeRaiseTarget = raiseTargetOverride || job.targetPrRepo || 'upstream';
+
+  const headerTitle = isOssSolve
+    ? 'Open Source Issue Solver'
+    : isOssFind
+      ? 'Open Source Issue Discovery'
+      : 'CI Analysis & Repair Pipeline';
 
   return (
     <div className="tracker-wrapper">
       <nav className="tracker-nav">
         <button className="back-btn" onClick={() => navigate('/dashboard')}>
-          <ArrowLeft size={18} /> Dashboard
+          <ArrowLeft size={16} /> Back to Studio
         </button>
+
         <div className="tracker-brand">
-          <Activity size={16} className="tracker-brand-icon" />
-          <span>AutoOps <span className="brand-accent">AI</span></span>
+          <span className="tracker-brand-mark">
+            <Terminal size={13} />
+          </span>
+          <span>AutoOps</span>
+          <span className="tracker-brand-sep">/</span>
+          <span className="tracker-brand-sub">Run</span>
         </div>
+
         <div className="repo-info">
-          <GitBranch size={16} />
+          <GitBranch size={14} />
           <span>
-            {job.repository?.fullName || 'Repository'} / {job.branch}
+            {job.repository?.fullName || 'Repository'} <code>{job.branch}</code>
           </span>
         </div>
       </nav>
 
       <main className="tracker-main">
-        <div className="tracker-header">
+        {/* Header */}
+        <header className="tracker-header">
           <div className="tracker-header-top">
-            <h1>Analysis Pipeline</h1>
+            <div>
+              <span className="tracker-eyebrow">
+                {isOssSolve ? (
+                  <>
+                    <Wrench size={12} /> OSS SOLVE &amp; PR
+                  </>
+                ) : isOssFind ? (
+                  <>
+                    <Radar size={12} /> OSS ISSUE AUDIT
+                  </>
+                ) : (
+                  <>
+                    <Terminal size={12} /> CI AUTONOMOUS FIX
+                  </>
+                )}
+              </span>
+              <h1>{headerTitle}</h1>
+            </div>
             <span className={`tracker-status-pill ${job.status.toLowerCase()}`}>
               {job.status}
             </span>
           </div>
-          <p>
-            Job ID: <code>{jobId}</code> &bull; Attempts: <strong>{job.attemptCount || attempts.length || 0}</strong>
-          </p>
-        </div>
+
+          <div className="tracker-meta-strip">
+            <span>
+              Job <code>{jobId.slice(0, 8)}</code>
+            </span>
+            <span>&middot;</span>
+            <span>
+              Attempts <strong>{job.attemptCount || attempts.length || 0}</strong>
+            </span>
+            {hasDistinctUpstream && (
+              <>
+                <span>&middot;</span>
+                <span>
+                  Upstream <code>{job.upstreamFullName}</code>
+                </span>
+              </>
+            )}
+            {job.issueNumber && (
+              <>
+                <span>&middot;</span>
+                <span>
+                  Issue <strong>#{job.issueNumber}</strong>
+                </span>
+              </>
+            )}
+          </div>
+        </header>
 
         {/* Pipeline Stepper */}
         <div className="stepper-container">
           {STAGES.map((stage, index) => {
             let stateClass = 'pending';
-            let label = stage;
+            let label = labels[stage] || stage;
 
             if (job.status === 'SUCCESS') {
               stateClass = 'completed';
@@ -126,11 +319,11 @@ export default function JobTracker() {
               <div key={stage} className={`step ${stateClass}`}>
                 <div className="step-icon">
                   {stateClass === 'completed' ? (
-                    <CheckCircle size={18} />
+                    <CheckCircle size={16} />
                   ) : stateClass === 'failed' ? (
-                    <XCircle size={18} />
+                    <XCircle size={16} />
                   ) : stateClass === 'active' ? (
-                    <Loader2 size={18} className="spinner" />
+                    <Loader2 size={16} className="spinner" />
                   ) : (
                     <div className="dot" />
                   )}
@@ -142,6 +335,252 @@ export default function JobTracker() {
           })}
         </div>
 
+        {/* OSS Solve Outcome Card: Issue Context, Explanation, PR & Comment Links */}
+        {(isOssSolve || job.prUrl || job.issueSummary) && !isOssFind && (
+          <section className="oss-outcome-card">
+            <div className="oss-outcome-header">
+              <div className="oss-outcome-title-wrap">
+                <span className="tracker-eyebrow">CONTRIBUTION REPORT</span>
+                <h2>
+                  {job.issueNumber ? `#${job.issueNumber} ` : ''}
+                  {job.issueTitle || 'Automated Code Resolution'}
+                </h2>
+              </div>
+
+              <div className="oss-outcome-links">
+                {job.issueUrl && (
+                  <a href={job.issueUrl} target="_blank" rel="noreferrer" className="outcome-link-btn">
+                    <CircleDot size={14} /> View Issue <ExternalLink size={12} />
+                  </a>
+                )}
+                {job.prUrl && (
+                  <a href={job.prUrl} target="_blank" rel="noreferrer" className="outcome-link-btn primary">
+                    <GitPullRequest size={14} /> Pull Request {job.prNumber ? `#${job.prNumber}` : ''}{' '}
+                    <ExternalLink size={12} />
+                  </a>
+                )}
+                {job.issueCommentUrl && (
+                  <a href={job.issueCommentUrl} target="_blank" rel="noreferrer" className="outcome-link-btn success">
+                    <MessageSquare size={14} /> Issue Comment Posted <ExternalLink size={12} />
+                  </a>
+                )}
+              </div>
+            </div>
+
+            {job.prBranch && (
+              <div className="oss-branch-meta">
+                <GitBranch size={13} />
+                <span>Branch created:</span>
+                <code>{job.prBranch}</code>
+              </div>
+            )}
+
+            {job.issueSummary ? (
+              <div className="oss-explanation-box">
+                <div className="oss-explanation-label">What was the issue &amp; how it was solved</div>
+                <pre className="oss-explanation-text">{job.issueSummary}</pre>
+              </div>
+            ) : (
+              !isTerminal && (
+                <div className="oss-explanation-box pending">
+                  Agent is currently analyzing the codebase and preparing the fix &amp; explanation...
+                </div>
+              )
+            )}
+          </section>
+        )}
+
+        {/* OSS Find Issues Deck: Review, Edit, Raise on GitHub, or Immediately Solve */}
+        {isOssFind && (
+          <section className="discovered-section">
+            <div className="discovered-header">
+              <div>
+                <span className="tracker-eyebrow">AUDIT FINDINGS</span>
+                <h2>
+                  Discovered Issues ({discoveredIssues.length})
+                </h2>
+              </div>
+
+              {hasDistinctUpstream && (
+                <div className="raise-target-switch">
+                  <span>Raise target:</span>
+                  <button
+                    type="button"
+                    className={activeRaiseTarget === 'upstream' ? 'active' : ''}
+                    onClick={() => setRaiseTargetOverride('upstream')}
+                  >
+                    Upstream ({job.upstreamFullName})
+                  </button>
+                  <button
+                    type="button"
+                    className={activeRaiseTarget === 'fork' ? 'active' : ''}
+                    onClick={() => setRaiseTargetOverride('fork')}
+                  >
+                    My Fork ({job.repository?.fullName})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {issueActionError && (
+              <div className="discovered-error">
+                <AlertTriangle size={15} /> {issueActionError}
+              </div>
+            )}
+
+            {discoveredIssues.length === 0 ? (
+              <div className="discovered-empty">
+                {isTerminal
+                  ? 'No high-confidence issues were detected during this audit.'
+                  : 'Codebase auditor is inspecting files in the sandbox. Discovered issues will appear here once the audit finishes.'}
+              </div>
+            ) : (
+              <div className="discovered-grid">
+                {discoveredIssues.map((issue, idx) => {
+                  const isEditing = editingIdx === idx;
+                  const draft = editDrafts[idx] || { title: issue.title, body: issue.body };
+                  return (
+                    <article key={idx} className="discovered-card">
+                      <div className="discovered-card-top">
+                        <div className="discovered-badges">
+                          <span className={`severity-pill ${issue.severity || 'medium'}`}>
+                            {(issue.severity || 'medium').toUpperCase()}
+                          </span>
+                          <span className="category-pill">{issue.category || 'bug'}</span>
+                          {issue.raisedUrl && (
+                            <a
+                              href={issue.raisedUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="raised-pill"
+                            >
+                              <Check size={12} /> Raised #{issue.raisedNumber} <ExternalLink size={11} />
+                            </a>
+                          )}
+                        </div>
+
+                        {!issue.raisedUrl && (
+                          <button
+                            type="button"
+                            className="edit-toggle-btn"
+                            onClick={() =>
+                              isEditing ? setEditingIdx(null) : handleStartEdit(idx, issue)
+                            }
+                          >
+                            <Pencil size={12} /> {isEditing ? 'Close editor' : 'Edit draft'}
+                          </button>
+                        )}
+                      </div>
+
+                      {isEditing ? (
+                        <div className="discovered-editor">
+                          <input
+                            type="text"
+                            value={draft.title}
+                            onChange={(e) =>
+                              setEditDrafts((prev) => ({
+                                ...prev,
+                                [idx]: { ...draft, title: e.target.value },
+                              }))
+                            }
+                            placeholder="Issue title"
+                          />
+                          <textarea
+                            rows={7}
+                            value={draft.body}
+                            onChange={(e) =>
+                              setEditDrafts((prev) => ({
+                                ...prev,
+                                [idx]: { ...draft, body: e.target.value },
+                              }))
+                            }
+                            placeholder="GitHub Markdown issue body"
+                          />
+                        </div>
+                      ) : (
+                        <>
+                          <h3 className="discovered-title">{draft.title}</h3>
+                          <p className="discovered-summary">{issue.summary}</p>
+
+                          {Array.isArray(issue.files) && issue.files.length > 0 && (
+                            <div className="discovered-files">
+                              {issue.files.map((f) => (
+                                <code key={f}>{f}</code>
+                              ))}
+                            </div>
+                          )}
+
+                          {issue.reproduction && (
+                            <div className="discovered-block">
+                              <span className="discovered-block-label">Evidence / Reproduction</span>
+                              <p>{issue.reproduction}</p>
+                            </div>
+                          )}
+
+                          {issue.suggestedFix && (
+                            <div className="discovered-block">
+                              <span className="discovered-block-label">Suggested Fix</span>
+                              <p>{issue.suggestedFix}</p>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      <div className="discovered-actions">
+                        {issue.raisedUrl ? (
+                          <a
+                            href={issue.raisedUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="outcome-link-btn success"
+                          >
+                            <CircleDot size={14} /> Open Issue #{issue.raisedNumber} on GitHub{' '}
+                            <ExternalLink size={12} />
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            className="outcome-link-btn primary"
+                            onClick={() => handleRaiseDiscoveredIssue(idx, issue)}
+                            disabled={raisingIdx === idx}
+                          >
+                            {raisingIdx === idx ? (
+                              <>
+                                <Loader2 size={14} className="spinner" /> Raising on GitHub...
+                              </>
+                            ) : (
+                              <>
+                                <Send size={14} /> Raise Issue on GitHub
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          className="outcome-link-btn"
+                          onClick={() => handleSolveDiscoveredIssue(idx, issue)}
+                          disabled={solvingIdx === idx}
+                        >
+                          {solvingIdx === idx ? (
+                            <>
+                              <Loader2 size={14} className="spinner" /> Starting Solver...
+                            </>
+                          ) : (
+                            <>
+                              <Wrench size={14} /> Solve &amp; Open PR
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* Live Terminal Log View */}
         <div className="terminal-container">
           <div className="terminal-header">
@@ -150,7 +589,7 @@ export default function JobTracker() {
               <span className="dot-yellow" />
               <span className="dot-green" />
             </div>
-            <Terminal size={14} /> <span>AutoOps AI — Live Execution Logs</span>
+            <Terminal size={13} /> <span>Sandbox Execution Stream</span>
           </div>
           <div className="terminal-body" ref={terminalRef}>
             {logs.length > 0 ? (
@@ -161,21 +600,21 @@ export default function JobTracker() {
                       [{new Date(entry.timestamp).toLocaleTimeString()}]
                     </span>
                   )}{' '}
-                  ➔ {entry.message}
+                  <span className="log-arrow">›</span> {entry.message}
                 </div>
               ))
             ) : (
-              <div className="log-line">➔ Waiting for background worker to pick up job...</div>
+              <div className="log-line">› Waiting for background worker to pick up job...</div>
             )}
 
-            {!isTerminal && <div className="blinking-cursor">_</div>}
+            {!isTerminal && <div className="blinking-cursor" />}
           </div>
         </div>
 
         {/* Attempt History & AI Fixes */}
         {attempts.length > 0 && (
           <div className="attempts-section">
-            <h2 className="attempts-title">Execution Attempts &amp; AI Fixes</h2>
+            <h2 className="attempts-title">Execution Attempts &amp; Code Changes</h2>
             <div className="attempts-list">
               {attempts.map((attempt) => (
                 <div key={attempt.id} className="attempt-card">
@@ -190,7 +629,7 @@ export default function JobTracker() {
                     <div key={tr.id} className="attempt-test-run">
                       <FlaskConical size={14} />
                       <span>
-                        Tests: {tr.passedTests}/{tr.totalTests} passed
+                        Checks: {tr.passedTests}/{tr.totalTests} passed
                         {tr.failedTests > 0 ? `, ${tr.failedTests} failed` : ''}
                         {tr.durationMs != null ? ` (${tr.durationMs}ms)` : ''}
                       </span>

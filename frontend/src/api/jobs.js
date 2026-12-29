@@ -1,19 +1,21 @@
 import { apiClient } from './client';
 
 /**
- * Create a new job (Starts Analysis)
- * @param {Object} repoData - The full repository data from GitHub API
- * @param {string} branch - The branch to analyze
+ * Create a new job (CI Fix, Open-Source Issue Solver, or Open-Source Issue Finder)
+ * @param {Object} repoData - The repository data from GitHub API
+ * @param {string} branch - The branch to clone/analyze
+ * @param {Object} extraOptions - Optional OSS contribution parameters
  */
-export const createJob = async (repoData, branch) => {
+export const createJob = async (repoData, branch, extraOptions = {}) => {
   const payload = {
-    githubRepoId: repoData.id,
+    githubRepoId: repoData.id || repoData.githubRepoId,
     name: repoData.name,
     fullName: repoData.fullName,
-    defaultBranch: repoData.defaultBranch,
-    isPrivate: repoData.private,
-    htmlUrl: repoData.url,
-    branch: branch,
+    defaultBranch: repoData.defaultBranch || 'main',
+    isPrivate: Boolean(repoData.private ?? repoData.isPrivate),
+    htmlUrl: repoData.url || repoData.htmlUrl || `https://github.com/${repoData.fullName}`,
+    branch,
+    ...extraOptions,
   };
 
   const response = await apiClient.post('/jobs', payload);
@@ -30,7 +32,7 @@ export const getUserJobs = async () => {
 
 /**
  * Get live status of a single job
- * @param {string} jobId 
+ * @param {string} jobId
  */
 export const getJobStatus = async (jobId) => {
   const response = await apiClient.get(`/jobs/${jobId}`);

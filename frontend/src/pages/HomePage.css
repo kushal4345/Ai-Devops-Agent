@@ -1,31 +1,31 @@
 /* ============================================
    GOOGLE FONTS IMPORT
    ============================================ */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
 
 :root {
-  --bg-primary: #080810;
-  --bg-secondary: #0d0d1a;
-  --bg-card: rgba(255,255,255,0.03);
-  --bg-card-hover: rgba(255,255,255,0.055);
-  --accent-cyan: #00d4ff;
-  --accent-violet: #7c3aed;
-  --accent-indigo: #4f46e5;
-  --accent-green: #10b981;
-  --status-success: #10b981;
-  --status-error: #ef4444;
-  --status-warning: #f59e0b;
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #475569;
-  --border: rgba(255,255,255,0.07);
-  --border-hover: rgba(255,255,255,0.14);
-  --font-sans: 'Inter', system-ui, sans-serif;
+  --bg-primary: #11110f;
+  --bg-secondary: #181715;
+  --bg-card: rgba(244, 239, 230, 0.03);
+  --bg-card-hover: rgba(244, 239, 230, 0.055);
+  --accent-cyan: #ef6837;
+  --accent-violet: #e5a93c;
+  --accent-indigo: #d95829;
+  --accent-green: #34c788;
+  --status-success: #34c788;
+  --status-error: #e55353;
+  --status-warning: #e5a93c;
+  --text-primary: #f4efe6;
+  --text-secondary: #aba497;
+  --text-muted: #726c62;
+  --border: #2c2a26;
+  --border-hover: #433f38;
+  --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
   --radius-sm: 6px;
   --radius-md: 10px;
-  --radius-lg: 16px;
-  --radius-xl: 24px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
