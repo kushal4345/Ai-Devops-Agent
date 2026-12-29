@@ -325,41 +325,79 @@ const runSandboxCommand = async (sandbox, command, timeoutMs = 300000) => {
 };
 
 /**
- * Parse basic test counts from common test runner outputs (Jest, Vitest, Pytest, Go).
+ * Parse REAL test counts from common test runner outputs (Jest, Vitest, Pytest, Go, Mocha, Django/unittest).
+ * NEVER fabricates fake "1/1 passed" counts when only a syntax check or git diff ran —
+ * returns totalTests: 0 with parsedFromRunner: false so callers and UI stay 100% honest.
  */
-const parseTestCounts = (logs, passed) => {
+const parseTestCounts = (logs = "", _passed = false) => {
+  const text = String(logs || "");
   let totalTests = 0;
   let passedTests = 0;
   let failedTests = 0;
   let skippedTests = 0;
 
-  // Jest / Vitest summary: "Tests: 1 failed, 4 passed, 5 total"
-  const jestMatch = logs.match(/Tests:\s+(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+skipped,\s*)?(?:(\d+)\s+passed,\s*)?(\d+)\s+total/i);
+  // 1. Jest / Vitest summary: "Tests: 1 failed, 4 passed, 5 total"
+  const jestMatch = text.match(/Tests:\s+(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+skipped,\s*)?(?:(\d+)\s+passed,\s*)?(\d+)\s+total/i);
   if (jestMatch) {
     failedTests = parseInt(jestMatch[1] || "0", 10);
     skippedTests = parseInt(jestMatch[2] || "0", 10);
     passedTests = parseInt(jestMatch[3] || "0", 10);
     totalTests = parseInt(jestMatch[4] || "0", 10);
-    return { totalTests, passedTests, failedTests, skippedTests };
+    return { totalTests, passedTests, failedTests, skippedTests, parsedFromRunner: true };
   }
 
-  // Pytest summary: "2 failed, 3 passed in 0.12s"
-  const pytestFailed = logs.match(/(\d+)\s+failed/i);
-  const pytestPassed = logs.match(/(\d+)\s+passed/i);
-  const pytestSkipped = logs.match(/(\d+)\s+skipped/i);
+  // 2. Pytest summary: "2 failed, 3 passed, 1 skipped in 0.12s"
+  const pytestLine = text.match(/={2,}\s*[^\n]*\b\d+\s+(?:passed|failed)[^\n]*={2,}/i)?.[0] || text;
+  const pytestFailed = pytestLine.match(/(\d+)\s+failed/i);
+  const pytestPassed = pytestLine.match(/(\d+)\s+passed/i);
+  const pytestSkipped = pytestLine.match(/(\d+)\s+skipped/i);
   if (pytestFailed || pytestPassed) {
     failedTests = pytestFailed ? parseInt(pytestFailed[1], 10) : 0;
     passedTests = pytestPassed ? parseInt(pytestPassed[1], 10) : 0;
     skippedTests = pytestSkipped ? parseInt(pytestSkipped[1], 10) : 0;
     totalTests = failedTests + passedTests + skippedTests;
-    return { totalTests, passedTests, failedTests, skippedTests };
+    return { totalTests, passedTests, failedTests, skippedTests, parsedFromRunner: true };
   }
 
-  // Fallback when counts cannot be parsed
-  totalTests = 1;
-  passedTests = passed ? 1 : 0;
-  failedTests = passed ? 0 : 1;
-  return { totalTests, passedTests, failedTests, skippedTests };
+  // 3. Python unittest / Django: "Ran 12 tests in 0.431s" + OK / FAILED (failures=2, errors=1)
+  const unittestRan = text.match(/Ran\s+(\d+)\s+tests?\s+in\s+[\d.]+s/i);
+  if (unittestRan) {
+    totalTests = parseInt(unittestRan[1], 10);
+    const failMatch = text.match(/failures=(\d+)/i);
+    const errMatch = text.match(/errors=(\d+)/i);
+    const skipMatch = text.match(/skipped=(\d+)/i);
+    failedTests = (failMatch ? parseInt(failMatch[1], 10) : 0) + (errMatch ? parseInt(errMatch[1], 10) : 0);
+    skippedTests = skipMatch ? parseInt(skipMatch[1], 10) : 0;
+    passedTests = Math.max(0, totalTests - failedTests - skippedTests);
+    return { totalTests, passedTests, failedTests, skippedTests, parsedFromRunner: true };
+  }
+
+  // 4. Mocha: "5 passing (120ms)" / "2 failing" / "1 pending"
+  const mochaPass = text.match(/(\d+)\s+passing\b/i);
+  const mochaFail = text.match(/(\d+)\s+failing\b/i);
+  const mochaPend = text.match(/(\d+)\s+pending\b/i);
+  if (mochaPass || mochaFail) {
+    passedTests = mochaPass ? parseInt(mochaPass[1], 10) : 0;
+    failedTests = mochaFail ? parseInt(mochaFail[1], 10) : 0;
+    skippedTests = mochaPend ? parseInt(mochaPend[1], 10) : 0;
+    totalTests = passedTests + failedTests + skippedTests;
+    return { totalTests, passedTests, failedTests, skippedTests, parsedFromRunner: true };
+  }
+
+  // 5. Go test verbose output: "--- PASS:" / "--- FAIL:" / "--- SKIP:"
+  const goPass = (text.match(/---\s+PASS:/g) || []).length;
+  const goFail = (text.match(/---\s+FAIL:/g) || []).length;
+  const goSkip = (text.match(/---\s+SKIP:/g) || []).length;
+  if (goPass + goFail + goSkip > 0) {
+    passedTests = goPass;
+    failedTests = goFail;
+    skippedTests = goSkip;
+    totalTests = goPass + goFail + goSkip;
+    return { totalTests, passedTests, failedTests, skippedTests, parsedFromRunner: true };
+  }
+
+  // No real unit test runner output found — return honest zeros (never fabricate 1/1 passed!)
+  return { totalTests: 0, passedTests: 0, failedTests: 0, skippedTests: 0, parsedFromRunner: false };
 };
 
 const extractTextContent = (content) => {
@@ -1054,15 +1092,35 @@ const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = ""
     })
   );
 
-  const ranked = Array.from(scores.entries())
-    .sort((a, b) => b[1].score - a[1].score)
-    .slice(0, 8);
+  // Stratify across top-level layers (e.g. apps/api AND apps/web) so full-stack issues surface both backend & frontend candidates
+  const allSorted = Array.from(scores.entries()).sort((a, b) => b[1].score - a[1].score);
+  const byLayer = new Map();
+  for (const entry of allSorted) {
+    const parts = entry[0].split("/");
+    const layer = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+    if (!byLayer.has(layer)) byLayer.set(layer, []);
+    byLayer.get(layer).push(entry);
+  }
+
+  const ranked = [];
+  const picked = new Set();
+  // Round-robin top hits across distinct layers first (up to 10 total)
+  for (let round = 0; round < 4 && ranked.length < 10; round++) {
+    for (const entries of byLayer.values()) {
+      if (ranked.length >= 10) break;
+      const item = entries[round];
+      if (item && !picked.has(item[0])) {
+        picked.add(item[0]);
+        ranked.push(item);
+      }
+    }
+  }
 
   if (ranked.length === 0) return "";
 
   if (log) {
     await log(
-      `Pre-localized ${ranked.length} candidate files in ${Date.now() - t0}ms (signals: ${topSignals.join(", ")})`,
+      `Pre-localized ${ranked.length} candidate files across ${byLayer.size} layer(s) in ${Date.now() - t0}ms (signals: ${topSignals.join(", ")})`,
       "info"
     );
   }
@@ -1074,7 +1132,73 @@ const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = ""
       return `${i + 1}. ${file} [${hitsLabel}]${sampleStr}`;
     })
     .join("\n")
-    .slice(0, 1800);
+    .slice(0, 2200);
+};
+
+/**
+ * Senior Code-Review Completeness Gate:
+ * Reviews the actual `git diff` against the reported issue BEFORE allowing an OSS fix to open a PR.
+ * Catches wrong API layers, missing permissions, unhandled coupled relations, unused imports,
+ * and missing frontend/backend counterparts when an issue spans multiple layers.
+ */
+const reviewPatchWithCritic = async ({ modelPool, issueContext, diffText, modifiedFiles = [], log }) => {
+  if (!modelPool || !issueContext || !diffText || !diffText.trim()) {
+    return { approved: true, missing: [] };
+  }
+
+  const systemPrompt = new SystemMessage(
+    `You are a strict Principal Software Engineer reviewing a Pull Request diff before it is opened.
+Decide whether the diff is a COMPLETE, SAFE, PRODUCTION-READY fix for the reported issue — NOT a half-baked or wrong-layer patch.
+
+Check ALL 5 criteria:
+1. RIGHT LAYER: Did it edit the actual code path users hit (e.g. Web App API vs external public API; BOTH frontend AND backend if the issue mentions UI/browser symptoms like "Frontend re-renders back" alongside backend state)?
+2. SECURITY & PERMISSIONS: Are authorization / membership / tenant / workspace checks enforced for any newly writable or cross-resource field?
+3. COUPLED DATA & SIDE EFFECTS: If moving/updating an entity (e.g. transferring an issue between projects), are coupled fields/relations/caches (such as state, labels, sequence_id, viewset URL scoping, or frontend store) properly handled?
+4. CODE CLEANLINESS: Any unused imports, syntax bugs, debug prints, or no-op changes?
+5. COMPLETENESS: Does the diff genuinely resolve all Steps to Reproduce?
+
+Respond ONLY with strict JSON (no markdown prose outside JSON):
+{"approved": true, "missing": []}
+OR if incomplete/unsafe/wrong-layer:
+{"approved": false, "missing": ["Specific missing file/layer/logic #1", "Specific missing check #2"]}`
+  );
+
+  const userPrompt = new HumanMessage(
+    [
+      `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: ${issueContext.issueTitle || "Issue"}`,
+      `Description:\n${(issueContext.issueBody || "").slice(0, 2000)}`,
+      `Modified files: ${modifiedFiles.join(", ") || "(none)"}`,
+      `Actual git diff:\n${diffText.slice(0, 7500)}`,
+    ].join("\n\n")
+  );
+
+  try {
+    const res = await modelPool.invoke({
+      messages: [systemPrompt, userPrompt],
+      tools: [],
+      log,
+    });
+    const raw = extractTextContent(res?.content || "").trim();
+    const jsonCandidate = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] || raw;
+    const start = jsonCandidate.indexOf("{");
+    const end = jsonCandidate.lastIndexOf("}");
+    if (start === -1 || end === -1 || end <= start) {
+      return { approved: true, missing: [] };
+    }
+    const parsed = JSON.parse(jsonCandidate.slice(start, end + 1));
+    if (typeof parsed.approved === "boolean") {
+      const missing = Array.isArray(parsed.missing)
+        ? parsed.missing.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 6)
+        : [];
+      return {
+        approved: parsed.approved || missing.length === 0,
+        missing,
+      };
+    }
+  } catch {
+    // Non-fatal: never crash pipeline if reviewer JSON fails to parse
+  }
+  return { approved: true, missing: [] };
 };
 
 /**
@@ -1307,6 +1431,7 @@ const buildAgentGraph = ({
   startWithDeveloper,
   issueContext,
   ciFailureContext,
+  enableReviewGate = Boolean(issueContext && !ciFailureContext),
   onLog,
   onAttempt,
   verifyFn,
@@ -1316,6 +1441,7 @@ const buildAgentGraph = ({
   const requireRealChanges = Boolean(isOssIssueMode || isCiRepairMode);
   const modelPool = customModelPool || createModelPool({ temperature: 0.2 });
   const highContext = modelPool.specs?.[0]?.provider === "gemini";
+  const maxToolSteps = highContext ? 22 : MAX_TOOL_STEPS_PER_ATTEMPT;
   let loggedPoolInfo = false;
   const ledger = { searches: new Set(), reads: new Set() };
 
@@ -1451,13 +1577,13 @@ const buildAgentGraph = ({
     // Two-phase discipline: prevent endless searching by locking search tools & forcing implementation
     const inEditOnlyPhase =
       editedSoFar === 0 &&
-      stepInAttempt < MAX_TOOL_STEPS_PER_ATTEMPT &&
-      (stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT - 2 || (state.attempts >= 1 && stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT - 4));
+      stepInAttempt < maxToolSteps &&
+      (stepInAttempt >= maxToolSteps - 2 || (state.attempts >= 1 && stepInAttempt >= maxToolSteps - 4));
     const inImplPhase =
       editedSoFar === 0 &&
       !inEditOnlyPhase &&
-      stepInAttempt < MAX_TOOL_STEPS_PER_ATTEMPT &&
-      (stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT - 5 || (state.attempts >= 1 && stepInAttempt >= 5));
+      stepInAttempt < maxToolSteps &&
+      (stepInAttempt >= maxToolSteps - 5 || (state.attempts >= 1 && stepInAttempt >= 5));
 
     if ((inImplPhase || inEditOnlyPhase) && lastLoggedImplAttempt !== state.attempts) {
       lastLoggedImplAttempt = state.attempts;
@@ -1468,7 +1594,7 @@ const buildAgentGraph = ({
     }
 
     const budgetNote =
-      stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT
+      stepInAttempt >= maxToolSteps
         ? "\nIMPORTANT: You have reached the tool step limit for this attempt. Stop calling tools and write your summary now."
         : inEditOnlyPhase
           ? "\nFINAL IMPLEMENTATION PHASE: Search and read tools are disabled. You have already inspected the codebase. Call edit_file or write_file RIGHT NOW to implement a concrete, clean fix for the issue!"
@@ -1476,7 +1602,6 @@ const buildAgentGraph = ({
             ? "\nIMPLEMENTATION PHASE: Search tools are now disabled. You already found the relevant files (see ledger). Read exact lines only if needed, then immediately call edit_file or write_file to implement the fix."
             : "";
 
-    const readLimitLabel = highContext ? "150" : "70";
     const ledgerLines = [];
     if (ledger.reads.size > 0) {
       ledgerLines.push(`Already read: ${Array.from(ledger.reads).slice(-12).join(", ")}`);
@@ -1492,36 +1617,40 @@ const buildAgentGraph = ({
 Failed CI checks: ${(ciFailureContext.failedNames || []).join(", ") || "CI workflow"}
 ${ciFailureContext.originalIssueTitle ? `Original PR goal (MUST preserve — do NOT revert the original fix): ${ciFailureContext.originalIssueTitle}` : ""}
 
-High-velocity workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch 2-4 independent tool calls in a single turn!):
+High-velocity workflow (max ${maxToolSteps} turns/attempt — batch 2-4 independent tool calls in a single turn!):
 1. DIAGNOSE CI LOGS: Read the exact GitHub CI errors, stack traces, linter/type errors, or test failures in the prompt and inspect the pre-localized candidate files first using file_outline / read_file.
 2. FIX ROOT CAUSE: Apply minimal, surgical edits with edit_file to make the failing CI checks pass WITHOUT undoing the original PR fix. Syntax diagnostics run automatically after each edit.
 3. SELF-REVIEW: Call get_git_diff to verify your diff is clean and complete, then stop calling tools and explain concisely what caused CI to fail and how you fixed it.${ledgerNote}${budgetNote}`
         )
       : isOssIssueMode
       ? new SystemMessage(
-          `You are a senior Open-Source Software Engineer inside ${REPO_DIR}.
-Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on ${issueContext.upstreamFullName || "this repository"}:
+          `You are a Principal Full-Stack Software Engineer inside ${REPO_DIR}.
+Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on ${issueContext.upstreamFullName || "this repository"} COMPLETELY and SAFELY:
 Title: ${issueContext.issueTitle || "User-supplied issue"}
 
-High-velocity workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch 2-4 independent tool calls in a single turn!):
-1. LOCALIZE FAST: Start with the pre-localized candidate files in the prompt. For large files (>200 lines), call file_outline FIRST to get exact class/method line numbers, then batch read_file calls on only the target lines. NEVER repeat searches in the ledger.
-2. PLAN: Trace the exact root cause across all affected files (UI -> store -> API/serializer/tests) before editing.
-3. PATCH: Apply clean, real surgical changes with edit_file (no-op edits are rejected; syntax diagnostics run automatically on every edit).
-4. SELF-REVIEW: After editing, call get_git_diff to verify your diff is complete and clean, then stop calling tools and respond with:
+High-velocity workflow (max ${maxToolSteps} turns/attempt — batch 2-4 independent tool calls in a single turn!):
+1. LOCALIZE ALL LAYERS: Start with the pre-localized candidate files across EVERY relevant layer. If the issue mentions UI/frontend behavior AND backend/API state, inspect BOTH the frontend (components/stores/services) AND the Web App backend (views/serializers/models) — do NOT edit only an external/public API or a single file when multiple layers are involved! Use file_outline on large files (>200 lines) first.
+2. COMPLETE DESIGN: Before patching, check ALL requirements:
+   - Authorization & permissions (e.g. target project/workspace membership checks)
+   - Coupled relations & side-effects (e.g. project-scoped state, labels, sequence_id, viewset URL scoping, frontend cache/store updates)
+   - Tests (add/update unit tests if a test suite exists next to the modified code)
+   - Zero unused imports or lint violations
+3. PATCH: Apply clean, surgical changes across all needed files with edit_file (no-op edits are rejected; syntax diagnostics run automatically on every edit).
+4. SELF-REVIEW: Call get_git_diff to inspect your full patch against every Step to Reproduce (a Senior Code Review Gate will also inspect your diff before any PR is opened!). Then stop calling tools and respond with:
    **What the Issue Was:** ...
    **Root Cause:** ...
    **How It Was Solved:** ...${ledgerNote}${budgetNote}`
         )
       : new SystemMessage(
           `You are an expert DevOps AI fixing failing checks in ${REPO_DIR}.
-Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent tool calls in parallel!):
+Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in parallel!):
 1. Start from the pre-localized candidate files; use file_outline + targeted read_file to inspect only the failing code.
 2. Use edit_file for surgical fixes (syntax diagnostics run automatically after each edit).
 3. Call get_git_diff to verify your patch, then stop calling tools so verification runs.${ledgerNote}${budgetNote}`
         );
 
     const activeTools =
-      stepInAttempt >= MAX_TOOL_STEPS_PER_ATTEMPT
+      stepInAttempt >= maxToolSteps
         ? []
         : inEditOnlyPhase
           ? editOnlyTools
@@ -1571,20 +1700,55 @@ Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent 
       }
     }
 
-    const passed = requireRealChanges ? testsPassed && hasRealGitChanges : testsPassed;
+    let passed = requireRealChanges ? testsPassed && hasRealGitChanges : testsPassed;
     const counts = parseTestCounts(logs, testsPassed);
+    let reviewMissing = [];
+
+    // Senior Code-Review Completeness Gate: before accepting an OSS patch, review the actual git diff
+    // against the full issue description so incomplete / wrong-layer / unsafe patches get sent back for completion.
+    if (passed && enableReviewGate && attemptNumber < MAX_ATTEMPTS) {
+      const diffRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git diff`, 15000);
+      const diffText = (diffRes.stdout || "").trim();
+      if (diffText) {
+        const verdict = await reviewPatchWithCritic({
+          modelPool,
+          issueContext,
+          diffText,
+          modifiedFiles: modifiedList,
+          log,
+        });
+        if (!verdict.approved && verdict.missing.length > 0) {
+          passed = false;
+          reviewMissing = verdict.missing;
+          await log(
+            `Code Review Gate REJECTED incomplete patch (Attempt #${attemptNumber}): ${reviewMissing.join(" | ")}`,
+            "warning"
+          );
+        } else {
+          await log(`Code Review Gate APPROVED patch (${modifiedList.length} file(s) modified).`, "success");
+        }
+      }
+    }
 
     if (requireRealChanges && testsPassed && !hasRealGitChanges) {
       await log(
-        `Verification attempt #${attemptNumber}: Checks pass, but no real file changes exist in git diff yet — prompting agent to implement an actual code fix.`,
+        `Verification attempt #${attemptNumber}: No real file changes exist in git diff yet — prompting agent to implement an actual code fix.`,
         "warning"
       );
-    } else {
+    } else if (reviewMissing.length === 0) {
+      const countsLabel = counts.parsedFromRunner
+        ? `${counts.passedTests}/${counts.totalTests} tests passed${counts.failedTests > 0 ? `, ${counts.failedTests} failed` : ""}`
+        : `static/syntax verification (no unit test suite ran)`;
       await log(
-        `Verification #${attemptNumber} (${effectiveCmd}) ${passed ? "PASSED" : "FAILED"} (${counts.passedTests}/${counts.totalTests} passed, ${durationMs}ms)`,
+        `Verification #${attemptNumber} (${effectiveCmd}) ${passed ? "PASSED" : "FAILED"} — ${countsLabel} (${durationMs}ms)`,
         passed ? "success" : "warning"
       );
     }
+
+    const attemptLogs =
+      reviewMissing.length > 0
+        ? `Code Review Gate rejected incomplete patch:\n${reviewMissing.map((m, i) => `${i + 1}. ${m}`).join("\n")}\n\n${logs}`
+        : logs;
 
     if (onAttempt) {
       const modMap = boundModifiedFiles || config?.configurable?.modifiedFiles;
@@ -1598,8 +1762,17 @@ Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent 
         attemptNumber,
         passed,
         durationMs,
-        logs,
+        logs: attemptLogs,
         counts,
+        command: effectiveCmd,
+        failureType:
+          reviewMissing.length > 0
+            ? "INCOMPLETE_FIX"
+            : requireRealChanges && testsPassed && !hasRealGitChanges
+              ? "NO_CHANGES"
+              : passed
+                ? null
+                : "TEST_FAILURE",
         modifiedFiles: modified,
       });
       if (modMap) {
@@ -1608,12 +1781,14 @@ Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent 
     }
 
     const feedbackMsg =
-      requireRealChanges && testsPassed && !hasRealGitChanges
-        ? "No real code changes exist in git diff yet. Use read_file and edit_file with actual code modifications to implement the fix before stopping."
-        : `Verification failed (Attempt ${attemptNumber}, cmd: ${effectiveCmd}). Tail of logs:\n${logs.slice(-1400)}`;
+      reviewMissing.length > 0
+        ? `SENIOR CODE REVIEW REJECTED YOUR PATCH AS INCOMPLETE. Do NOT stop yet — address EVERY single review item below across all needed files (backend + frontend + permissions + coupled relations + tests), then call get_git_diff:\n${reviewMissing.map((m, i) => `${i + 1}. ${m}`).join("\n")}`
+        : requireRealChanges && testsPassed && !hasRealGitChanges
+          ? "No real code changes exist in git diff yet. Use read_file and edit_file with actual code modifications to implement the fix before stopping."
+          : `Verification failed (Attempt ${attemptNumber}, cmd: ${effectiveCmd}). Tail of logs:\n${logs.slice(-1400)}`;
 
     return {
-      testLogs: logs,
+      testLogs: attemptLogs,
       isFixed: passed,
       attempts: attemptNumber,
       toolSteps: 0,
@@ -1628,7 +1803,7 @@ Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent 
       lastMessage &&
       lastMessage.tool_calls &&
       lastMessage.tool_calls.length > 0 &&
-      state.toolSteps < MAX_TOOL_STEPS_PER_ATTEMPT
+      state.toolSteps < maxToolSteps
     ) {
       return "tools";
     }
@@ -1664,6 +1839,7 @@ const runAgent = async (sandbox, options = {}) => {
     initialLogs = "",
     issueContext = null,
     ciFailureContext = null,
+    enableReviewGate,
     onLog,
     onAttempt,
     verifyFn,
@@ -1689,6 +1865,7 @@ const runAgent = async (sandbox, options = {}) => {
     startWithDeveloper,
     issueContext,
     ciFailureContext,
+    enableReviewGate: enableReviewGate !== undefined ? enableReviewGate : Boolean(issueContext && !ciFailureContext),
     onLog,
     onAttempt: wrappedOnAttempt,
     verifyFn,
@@ -1907,6 +2084,7 @@ module.exports = {
   toGeminiPayloadMessages,
   extractIssueSignals,
   preLocalizeIssueFiles,
+  reviewPatchWithCritic,
   getModelChain,
   getGeminiModelChain,
   getUnifiedModelSpecs,

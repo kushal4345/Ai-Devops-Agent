@@ -384,4 +384,96 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
     });
     expect(runAgent).not.toHaveBeenCalled();
   });
+
+  test('auto-recreates expired sandbox during long CI wait and retries across round failures up to limit', async () => {
+    const expiredSandbox = {
+      commands: {
+        run: jest.fn(async () => {
+          throw new Error('Sandbox is probably not running anymore');
+        }),
+      },
+    };
+    const freshSandbox = makeMockSandbox(['sha_recovered_fix']);
+    const recreateSandbox = jest.fn(async () => freshSandbox);
+    const prisma = makeMockPrisma();
+
+    const githubService = {
+      getCombinedCIStatus: jest.fn(async ({ sha }) => {
+        if (sha === 'sha_recovered_fix') {
+          return {
+            state: 'SUCCESS',
+            workflowRuns: [{ id: 6002, name: 'Lint API', status: 'completed', conclusion: 'success', head_branch: 'autoops/fix-r' }],
+            checkRuns: [],
+            commitStatuses: [],
+            failedWorkflowRuns: [],
+            failedCheckRuns: [],
+            failedStatuses: [],
+            pendingCount: 0,
+            totalCount: 1,
+          };
+        }
+        return {
+          state: 'FAILURE',
+          workflowRuns: [{ id: 6001, name: 'Lint API', status: 'completed', conclusion: 'failure', head_branch: 'autoops/fix-r' }],
+          checkRuns: [],
+          commitStatuses: [],
+          failedWorkflowRuns: [{ id: 6001, name: 'Lint API', conclusion: 'failure' }],
+          failedCheckRuns: [],
+          failedStatuses: [],
+          pendingCount: 0,
+          totalCount: 1,
+        };
+      }),
+      getCIFailureDetails: jest.fn(async () => ({
+        summary: 'Failed CI checks: Lint API',
+        failedNames: ['Lint API'],
+        logs: 'F401 unused import Project',
+      })),
+      createIssueComment: jest.fn().mockResolvedValue({}),
+    };
+
+    let agentCalls = 0;
+    const runAgent = jest.fn(async () => {
+      agentCalls += 1;
+      // Round 1 fails transiently; ciMonitor must NOT abort early and must retry Round 2!
+      if (agentCalls === 1) {
+        return { isFixed: false, modifiedFiles: [] };
+      }
+      return {
+        isFixed: true,
+        modifiedFiles: [{ filePath: 'apps/api/issue.py', description: 'Remove unused import' }],
+        issueSummary: 'Removed unused import.',
+      };
+    });
+
+    const result = await watchAndFixPullRequestCI({
+      sandbox: expiredSandbox,
+      recreateSandbox,
+      jobId: 'job-recover',
+      token: 'gho_test',
+      prOwner: 'acme',
+      prRepoName: 'app',
+      prNumber: 55,
+      prUrl: 'https://github.com/acme/app/pull/55',
+      fixBranch: 'autoops/fix-r',
+      initialSha: 'sha_start',
+      testCmd: 'npm test',
+      maxRounds: 5,
+      prisma,
+      githubService,
+      runAgent,
+      sleep: async () => {},
+      pollIntervalMs: 5,
+      initialAppearTimeoutMs: 20,
+    });
+
+    expect(recreateSandbox).toHaveBeenCalledWith('autoops/fix-r');
+    expect(agentCalls).toBe(2);
+    expect(result).toEqual({
+      ciPassed: true,
+      ciState: 'SUCCESS',
+      roundsUsed: 2,
+      finalSha: 'sha_recovered_fix',
+    });
+  });
 });

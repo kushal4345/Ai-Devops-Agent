@@ -25,6 +25,7 @@ describe('parseTestCounts', () => {
       passedTests: 5,
       failedTests: 2,
       skippedTests: 1,
+      parsedFromRunner: true,
     });
   });
 
@@ -35,15 +36,34 @@ describe('parseTestCounts', () => {
       passedTests: 4,
       failedTests: 1,
       skippedTests: 2,
+      parsedFromRunner: true,
     });
   });
 
-  test('falls back gracefully for unknown test output', () => {
-    expect(parseTestCounts('all good', true)).toEqual({
-      totalTests: 1,
-      passedTests: 1,
+  test('parses Django/unittest and Mocha test summaries', () => {
+    expect(parseTestCounts('Ran 12 tests in 0.41s\n\nOK', true)).toEqual({
+      totalTests: 12,
+      passedTests: 12,
       failedTests: 0,
       skippedTests: 0,
+      parsedFromRunner: true,
+    });
+    expect(parseTestCounts('  5 passing (90ms)\n  2 failing\n  1 pending', false)).toEqual({
+      totalTests: 8,
+      passedTests: 5,
+      failedTests: 2,
+      skippedTests: 1,
+      parsedFromRunner: true,
+    });
+  });
+
+  test('returns honest zeros (never fake 1/1 passed) when no real unit test runner output is present', () => {
+    expect(parseTestCounts('apps/api/issue.py | 2 +-', true)).toEqual({
+      totalTests: 0,
+      passedTests: 0,
+      failedTests: 0,
+      skippedTests: 0,
+      parsedFromRunner: false,
     });
   });
 });
@@ -393,6 +413,7 @@ describe('runAgent end-to-end ToolNode execution', () => {
       testCommand: 'git diff --stat',
       initialLogs: 'Monorepo baseline skipped.',
       modelPool: mockPool,
+      enableReviewGate: false,
       issueContext: {
         upstreamFullName: 'makeplane/plane',
         issueNumber: 2733,
@@ -497,13 +518,13 @@ describe('runAgent end-to-end ToolNode execution', () => {
       invoke: async ({ tools }) => {
         turn++;
         toolNamesPerStep.push(tools.map((t) => t.name));
-        if (turn <= 11) {
+        if (turn <= 17) {
           return new AIMessage({
             content: '',
             tool_calls: [{ id: `r${turn}`, name: 'read_file', args: { path: 'src/a.js', startLine: 1, endLine: 10 }, type: 'tool_call' }],
           });
         }
-        if (turn === 12) {
+        if (turn === 18) {
           return new AIMessage({
             content: '',
             tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'src/a.js', oldText: 'const a = 1;', newText: 'const a = 2;' }, type: 'tool_call' }],
@@ -517,6 +538,7 @@ describe('runAgent end-to-end ToolNode execution', () => {
       testCommand: 'git diff --stat',
       initialLogs: 'Monorepo',
       modelPool: mockPool,
+      enableReviewGate: false,
       issueContext: { upstreamFullName: 'org/repo', issueNumber: 1, issueTitle: 'Fix a', issueBody: 'Change a' },
     });
 
@@ -524,10 +546,10 @@ describe('runAgent end-to-end ToolNode execution', () => {
     // Step 1 has all 7 tools including search_code & find_files
     expect(toolNamesPerStep[0]).toContain('search_code');
     expect(toolNamesPerStep[0]).toContain('find_files');
-    // Step 11 (index 10) enters Implementation Phase -> search tools removed, edit_file kept!
-    expect(toolNamesPerStep[10]).not.toContain('search_code');
-    expect(toolNamesPerStep[10]).not.toContain('find_files');
-    expect(toolNamesPerStep[10]).toContain('edit_file');
+    // Step 17 (index 16) enters Implementation Phase -> search tools removed, edit_file kept!
+    expect(toolNamesPerStep[16]).not.toContain('search_code');
+    expect(toolNamesPerStep[16]).not.toContain('find_files');
+    expect(toolNamesPerStep[16]).toContain('edit_file');
   });
 
   test('rejects no-op edit_file calls (oldText === newText) so agent cannot reward-hack verification', async () => {
@@ -706,5 +728,102 @@ describe('runAgent end-to-end ToolNode execution', () => {
     expect(diagMsg).toContain('SyntaxError');
     expect(diffMsg).toContain('+  return a + b;');
     expect(files['/home/user/repo/src/calc.js']).toContain('return a + b;');
+  });
+
+  test('Senior Code-Review Completeness Gate rejects incomplete patch and sends agent back to finish missing layers', async () => {
+    const files = {
+      '/home/user/repo/apps/api/issue.py': 'read_only = ["project"]\n',
+      '/home/user/repo/apps/web/store.ts': 'updateIssue(id) { return oldProject; }\n',
+    };
+    const attemptsSeen = [];
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          if (cmd.includes('cat "/home/user/repo/apps/api/issue.py"')) {
+            return { exitCode: 0, stdout: files['/home/user/repo/apps/api/issue.py'], stderr: '' };
+          }
+          if (cmd.includes('cat "/home/user/repo/apps/web/store.ts"')) {
+            return { exitCode: 0, stdout: files['/home/user/repo/apps/web/store.ts'], stderr: '' };
+          }
+          if (cmd.includes('git status --porcelain')) {
+            return { exitCode: 0, stdout: ' M apps/api/issue.py', stderr: '' };
+          }
+          if (cmd.includes('git diff')) {
+            return {
+              exitCode: 0,
+              stdout: `diff --git a/apps/api/issue.py\n+${files['/home/user/repo/apps/api/issue.py']}\n+${files['/home/user/repo/apps/web/store.ts']}`,
+              stderr: '',
+            };
+          }
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      },
+      files: {
+        write: async (p, content) => {
+          files[p] = content;
+        },
+      },
+    };
+
+    let devTurn = 0;
+    let criticCalls = 0;
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-3.6-flash', provider: 'gemini', model: 'gemini-3.6-flash', maxInputTokens: 28000 }],
+      primaryBudget: 28000,
+      invoke: async ({ tools }) => {
+        // Critic calls have tools: []
+        if (!tools || tools.length === 0) {
+          criticCalls++;
+          if (criticCalls === 1) {
+            return new AIMessage(
+              JSON.stringify({
+                approved: false,
+                missing: ['Frontend store in apps/web/store.ts still returns oldProject'],
+              })
+            );
+          }
+          return new AIMessage(JSON.stringify({ approved: true, missing: [] }));
+        }
+        devTurn++;
+        if (devTurn === 1) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e1', name: 'edit_file', args: { path: 'apps/api/issue.py', oldText: 'read_only = ["project"]', newText: 'read_only = []' }, type: 'tool_call' }],
+          });
+        }
+        if (devTurn === 2) {
+          return new AIMessage('Updated serializer.');
+        }
+        if (devTurn === 3) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'e2', name: 'edit_file', args: { path: 'apps/web/store.ts', oldText: 'return oldProject;', newText: 'return nextProject;' }, type: 'tool_call' }],
+          });
+        }
+        return new AIMessage('Updated both backend serializer and frontend store.');
+      },
+    };
+
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'git diff --stat',
+      initialLogs: 'Monorepo',
+      modelPool: mockPool,
+      enableReviewGate: true,
+      issueContext: {
+        upstreamFullName: 'makeplane/plane',
+        issueNumber: 2733,
+        issueTitle: 'Unable to transfer task to another project',
+        issueBody: 'Frontend re-renders back to original project after selecting another project.',
+      },
+      onAttempt: async (a) => attemptsSeen.push(a),
+    });
+
+    expect(criticCalls).toBe(2);
+    expect(attemptsSeen).toHaveLength(2);
+    expect(attemptsSeen[0].passed).toBe(false);
+    expect(attemptsSeen[0].failureType).toBe('INCOMPLETE_FIX');
+    expect(attemptsSeen[1].passed).toBe(true);
+    expect(res.isFixed).toBe(true);
+    expect(files['/home/user/repo/apps/web/store.ts']).toContain('return nextProject;');
   });
 });

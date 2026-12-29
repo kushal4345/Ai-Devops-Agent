@@ -107,12 +107,34 @@ const getRepositoryIssues = async ({ token, owner, repo, state = 'open', page = 
 };
 
 const createPullRequest = async ({ token, owner, repo, title, body, head, base }) => {
-  const { data } = await axios.post(
-    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
-    { title, body, head, base },
-    { headers: githubHeaders(token) }
-  );
-  return data;
+  try {
+    const { data } = await axios.post(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
+      { title, body, head, base },
+      { headers: githubHeaders(token) }
+    );
+    return data;
+  } catch (err) {
+    // If a PR already exists for this head branch (HTTP 422), return the open PR instead of failing
+    if (err.response?.status === 422) {
+      const headQuery = head.includes(':') ? head : `${owner}:${head}`;
+      try {
+        const { data: existing } = await axios.get(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
+          {
+            params: { state: 'open', head: headQuery, per_page: 1 },
+            headers: githubHeaders(token),
+          }
+        );
+        if (Array.isArray(existing) && existing[0]) {
+          return existing[0];
+        }
+      } catch {
+        // Fall through to throw original 422 error
+      }
+    }
+    throw err;
+  }
 };
 
 const createIssueComment = async ({ token, owner, repo, issueNumber, body }) => {

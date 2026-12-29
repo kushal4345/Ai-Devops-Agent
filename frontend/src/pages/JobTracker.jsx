@@ -660,7 +660,10 @@ export default function JobTracker() {
               {attempts.map((attempt) => (
                 <div key={attempt.id} className="attempt-card">
                   <div className="attempt-header">
-                    <span className="attempt-num">Attempt #{attempt.attemptNumber}</span>
+                    <span className="attempt-num">
+                      Attempt #{attempt.attemptNumber}
+                      {attempt.failureType && attempt.status === 'FAILED' ? ` · ${attempt.failureType}` : ''}
+                    </span>
                     <span className={`attempt-badge ${attempt.status.toLowerCase()}`}>
                       {attempt.status}
                     </span>
@@ -670,8 +673,17 @@ export default function JobTracker() {
                     <div key={tr.id} className="attempt-test-run">
                       <FlaskConical size={14} />
                       <span>
-                        Checks: {tr.passedTests}/{tr.totalTests} passed
-                        {tr.failedTests > 0 ? `, ${tr.failedTests} failed` : ''}
+                        {tr.totalTests > 0 ? (
+                          <>
+                            Tests: {tr.passedTests}/{tr.totalTests} passed
+                            {tr.failedTests > 0 ? `, ${tr.failedTests} failed` : ''}
+                            {tr.skippedTests > 0 ? `, ${tr.skippedTests} skipped` : ''}
+                          </>
+                        ) : tr.status === 'PASSED' ? (
+                          <>Static/syntax check passed (no local unit test suite ran)</>
+                        ) : (
+                          <>Verification failed (no local unit tests passed)</>
+                        )}
                         {tr.durationMs != null ? ` (${tr.durationMs}ms)` : ''}
                       </span>
                     </div>

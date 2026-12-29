@@ -180,9 +180,49 @@ while (dir.startsWith('${REPO_DIR}') && dir !== '${REPO_DIR}') {
       }
     }
 
-    // Fallback syntax verification on modified files when monorepo runner (e.g. turbo) is unavailable
+    // Fallback static/lint/syntax verification on modified files when monorepo runner (e.g. turbo) is unavailable
     const jsFiles = modifiedFiles.filter((f) => /\.(js|mjs|cjs)$/i.test(f));
+    const tsFiles = modifiedFiles.filter((f) => /\.(ts|tsx)$/i.test(f));
     const pyFiles = modifiedFiles.filter((f) => /\.py$/i.test(f));
+
+    if (pyFiles.length > 0) {
+      const quotedPy = pyFiles.map((f) => `"${f}"`).join(' ');
+      // Real compile check + AST unused-import check on added imports + ruff/flake8 if available in sandbox
+      const pyAstUnusedCheck = `python3 -c '
+import ast, subprocess, sys
+files = sys.argv[1:]
+errs = []
+for f in files:
+    if f.endswith("__init__.py"): continue
+    diff = subprocess.run(["git", "diff", "--unified=0", "--", f], capture_output=True, text=True).stdout
+    added_lines = set()
+    cur = 0
+    for line in diff.splitlines():
+        if line.startswith("@@"):
+            plus = line.split("+")[1].split(" ")[0]
+            cur = int(plus.split(",")[0])
+        elif line.startswith("+") and not line.startswith("+++"):
+            added_lines.add(cur)
+            cur += 1
+    with open(f, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read(), filename=f)
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and getattr(node, "lineno", 0) in added_lines:
+            for alias in node.names:
+                if alias.name == "*": continue
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound not in used:
+                    errs.append(f"{f}:{node.lineno}: F401 newly added import \"{bound}\" is unused")
+if errs:
+    print("\\n".join(errs))
+    sys.exit(1)
+' ${quotedPy}`;
+      const checkCmd = `python3 -m py_compile ${quotedPy} && ${pyAstUnusedCheck} && (command -v ruff >/dev/null 2>&1 && ruff check ${quotedPy} || true)`;
+      await log(`Running Python syntax & lint check on modified files (${pyFiles.join(', ')})...`, 'info');
+      const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${checkCmd}`);
+      return { execution, command: `py_compile + unused-import/lint check (${pyFiles.join(', ')})` };
+    }
 
     if (jsFiles.length > 0) {
       const checkCmd = jsFiles.map((f) => `node --check "${f}"`).join(' && ');
@@ -190,11 +230,16 @@ while (dir.startsWith('${REPO_DIR}') && dir !== '${REPO_DIR}') {
       const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${checkCmd}`);
       return { execution, command: checkCmd };
     }
-    if (pyFiles.length > 0) {
-      const checkCmd = pyFiles.map((f) => `python3 -m py_compile "${f}"`).join(' && ');
-      await log(`Running syntax check on modified Python files (${checkCmd})...`, 'info');
-      const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${checkCmd}`);
-      return { execution, command: checkCmd };
+
+    if (tsFiles.length > 0) {
+      const quotedTs = tsFiles.map((f) => `"${f}"`).join(' ');
+      const eslintCheck = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && test -x ./node_modules/.bin/eslint`);
+      if (eslintCheck.exitCode === 0) {
+        const lintCmd = `./node_modules/.bin/eslint ${quotedTs}`;
+        await log(`Running ESLint on modified TypeScript files (${tsFiles.join(', ')})...`, 'info');
+        const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${lintCmd}`);
+        return { execution, command: lintCmd };
+      }
     }
 
     // Check git diff non-empty for TypeScript/other files when full monorepo toolchain isn't installed
@@ -253,12 +298,33 @@ const jobWorker = new Worker(
         `Initializing E2B Cloud Sandbox (15m lifetime) for ${repo.fullName}${dbJob.upstreamFullName ? ` (upstream: ${dbJob.upstreamFullName})` : ''}...`
       );
       const SANDBOX_TIMEOUT_MS = 15 * 60 * 1000;
-      const sandbox = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
-      // Keep-alive heartbeat: extend sandbox lifetime every 2 minutes so long jobs never expire mid-run
+      let sandbox = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
+      // Keep-alive heartbeat: extend active sandbox lifetime every 2 minutes so long jobs never expire mid-run
       const sandboxHeartbeat = setInterval(() => {
         sandbox.setTimeout(SANDBOX_TIMEOUT_MS).catch(() => {});
       }, 2 * 60 * 1000);
       if (typeof sandboxHeartbeat.unref === 'function') sandboxHeartbeat.unref();
+
+      const gitAuthor = repo.user?.username || 'AutoOps AI';
+      const recreateSandboxForBranch = async (targetBranch) => {
+        try {
+          await sandbox.kill();
+        } catch {}
+        const fresh = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
+        sandbox = fresh;
+        const reClone = await runSandboxCommand(
+          fresh,
+          `git clone --depth 1 --branch "${targetBranch}" --single-branch "${cloneUrl}" ${REPO_DIR}`
+        );
+        if (reClone.exitCode !== 0) {
+          throw new Error(`Could not re-clone branch ${targetBranch} into fresh sandbox.`);
+        }
+        await runSandboxCommand(
+          fresh,
+          `cd ${REPO_DIR} && git config user.name "${gitAuthor}" && git config user.email "${gitAuthor}@users.noreply.github.com"`
+        );
+        return fresh;
+      };
 
       try {
         await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${branch}, shallow)...`);
@@ -343,7 +409,7 @@ const jobWorker = new Worker(
         let durationMs = 0;
         let initialLogs = '';
         let isFixed = true;
-        let initialCounts = { totalTests: 1, passedTests: 1, failedTests: 0, skippedTests: 0 };
+        let initialCounts = { totalTests: 0, passedTests: 0, failedTests: 0, skippedTests: 0, parsedFromRunner: false };
 
         if (skipRootBaseline) {
           await appendJobLog(
@@ -475,41 +541,49 @@ const jobWorker = new Worker(
           // ============================================================
           // MODE B & C: CI_FIX & OSS_SOLVE_ISSUE
           // ============================================================
-          await prisma.jobAttempt.create({
-            data: {
-              jobId,
-              attemptNumber: 1,
-              status: isFixed ? 'SUCCESS' : 'FAILED',
-              failureType: isFixed ? null : 'TEST_FAILURE',
-              errorSummary: isFixed ? null : initialLogs.slice(-1000),
-              completedAt: new Date(),
-              testRuns: {
-                create: {
-                  totalTests: initialCounts.totalTests,
-                  passedTests: initialCounts.passedTests,
-                  failedTests: initialCounts.failedTests,
-                  skippedTests: initialCounts.skippedTests,
-                  durationMs,
-                  status: isFixed ? 'PASSED' : 'FAILED',
+          let latestAttemptNumber = 0;
+
+          // Only record a baseline JobAttempt when real baseline checks actually ran (never fake a 0ms 1/1 passed row!)
+          if (!skipRootBaseline) {
+            latestAttemptNumber = 1;
+            await prisma.jobAttempt.create({
+              data: {
+                jobId,
+                attemptNumber: 1,
+                status: isFixed ? 'SUCCESS' : 'FAILED',
+                failureType: isFixed ? null : 'TEST_FAILURE',
+                errorSummary: isFixed ? null : initialLogs.slice(-1000),
+                completedAt: new Date(),
+                testRuns: {
+                  create: {
+                    totalTests: initialCounts.totalTests,
+                    passedTests: initialCounts.passedTests,
+                    failedTests: initialCounts.failedTests,
+                    skippedTests: initialCounts.skippedTests,
+                    durationMs,
+                    status: isFixed ? 'PASSED' : 'FAILED',
+                  },
                 },
               },
-            },
-          });
+            });
 
-          await prisma.job.update({
-            where: { id: jobId },
-            data: { attemptCount: 1 },
-          });
+            await prisma.job.update({
+              where: { id: jobId },
+              data: { attemptCount: 1 },
+            });
 
-          await appendJobLog(
-            jobId,
-            `Baseline tests ${isFixed ? 'PASSED' : 'FAILED'} (${initialCounts.passedTests}/${initialCounts.totalTests} passed, ${durationMs}ms).`,
-            isFixed ? 'success' : 'warning'
-          );
+            const baselineSummary = initialCounts.parsedFromRunner
+              ? `${initialCounts.passedTests}/${initialCounts.totalTests} tests passed, ${durationMs}ms`
+              : `${durationMs}ms`;
+            await appendJobLog(
+              jobId,
+              `Baseline checks ${isFixed ? 'PASSED' : 'FAILED'} (${baselineSummary}).`,
+              isFixed ? 'success' : 'warning'
+            );
+          }
 
           let modifiedFiles = [];
           let issueSummary = '';
-          let latestAttemptNumber = 1;
 
           // In OSS_SOLVE_ISSUE mode we ALWAYS run the agent to solve the requested issue.
           // In CI_FIX mode we only run the agent if initial tests failed.
@@ -527,7 +601,7 @@ const jobWorker = new Worker(
               'warning'
             );
 
-            let attemptOffset = 1;
+            let attemptOffset = latestAttemptNumber;
             const finalState = await runAgent(sandbox, {
               testCommand: testCmd,
               initialLogs,
@@ -541,7 +615,7 @@ const jobWorker = new Worker(
                   }
                 : null,
               onLog: (msg, level) => appendJobLog(jobId, msg, level),
-              onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, modifiedFiles: files }) => {
+              onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, failureType, modifiedFiles: files }) => {
                 const dbAttemptNumber = attemptOffset + attemptNumber;
                 latestAttemptNumber = dbAttemptNumber;
                 await prisma.jobAttempt.create({
@@ -549,7 +623,7 @@ const jobWorker = new Worker(
                     jobId,
                     attemptNumber: dbAttemptNumber,
                     status: passed ? 'SUCCESS' : 'FAILED',
-                    failureType: passed ? null : 'TEST_FAILURE',
+                    failureType: passed ? null : failureType || 'TEST_FAILURE',
                     errorSummary: passed ? null : logs.slice(-1000),
                     completedAt: new Date(),
                     testRuns: {
@@ -609,7 +683,6 @@ const jobWorker = new Worker(
 
             await appendJobLog(jobId, `Creating branch "${fixBranch}", committing fixes, and pushing to ${repo.fullName}...`);
 
-            const gitAuthor = repo.user?.username || 'AutoOps AI';
             await runSandboxCommand(
               sandbox,
               `cd ${REPO_DIR} && git config user.name "${gitAuthor}" && git config user.email "${gitAuthor}@users.noreply.github.com"`
@@ -742,6 +815,7 @@ const jobWorker = new Worker(
                 // fix the code, commit & push to the same PR branch, and re-check CI until green or limit (5) reached.
                 await watchAndFixPullRequestCI({
                   sandbox,
+                  recreateSandbox: recreateSandboxForBranch,
                   jobId,
                   token,
                   prOwner,

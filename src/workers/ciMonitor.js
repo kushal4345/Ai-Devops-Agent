@@ -6,7 +6,7 @@ const DEFAULT_MAX_CI_FIX_ROUNDS = Math.max(1, parseInt(process.env.MAX_CI_FIX_RO
 const DEFAULT_CI_POLL_INTERVAL_MS = Math.max(1000, parseInt(process.env.CI_POLL_INTERVAL_MS || '15000', 10) || 15000);
 const DEFAULT_CI_INITIAL_APPEAR_TIMEOUT_MS = Math.max(
   5000,
-  parseInt(process.env.CI_INITIAL_APPEAR_TIMEOUT_MS || '45000', 10) || 45000
+  parseInt(process.env.CI_INITIAL_APPEAR_TIMEOUT_MS || '75000', 10) || 75000
 );
 const DEFAULT_CI_MAX_WAIT_MS = Math.max(
   15000,
@@ -152,8 +152,12 @@ const pollPRCIStatus = async ({
 
     if (log) {
       const doneCount = Math.max(0, ciStatus.totalCount - ciStatus.pendingCount);
+      const runSummary = (ciStatus.workflowRuns || [])
+        .slice(0, 5)
+        .map((r) => `${r.name || 'CI'}:${r.conclusion || r.status}`)
+        .join(', ');
       const progressMsg = sawAnyChecks
-        ? `Watching PR CI${roundLabel} (${sha.slice(0, 7)}): ${doneCount}/${ciStatus.totalCount} check(s) completed, ${ciStatus.pendingCount} running...`
+        ? `Watching PR CI${roundLabel} (${sha.slice(0, 7)}): ${doneCount}/${ciStatus.totalCount} check(s) completed, ${ciStatus.pendingCount} running${runSummary ? ` [${runSummary}]` : ''}...`
         : `Waiting for GitHub CI checks to start on commit ${sha.slice(0, 7)}${roundLabel}...`;
       if (progressMsg !== lastProgressMsg) {
         lastProgressMsg = progressMsg;
@@ -173,7 +177,8 @@ const pollPRCIStatus = async ({
  * the failure on the PR branch, commits & pushes, and re-watches CI — up to `maxRounds` (default 5).
  */
 const watchAndFixPullRequestCI = async ({
-  sandbox,
+  sandbox: initialSandbox,
+  recreateSandbox = null,
   jobId,
   token,
   prOwner,
@@ -196,9 +201,28 @@ const watchAndFixPullRequestCI = async ({
   initialAppearTimeoutMs = DEFAULT_CI_INITIAL_APPEAR_TIMEOUT_MS,
   maxWaitMs = DEFAULT_CI_MAX_WAIT_MS,
 }) => {
+  let sandbox = initialSandbox;
   let currentSha = initialSha;
   let ciFixRoundsUsed = 0;
   let currentAttemptOffset = attemptOffset;
+  let pendingCiFailureDetails = null;
+
+  const ensureSandboxAlive = async () => {
+    try {
+      const ping = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git rev-parse --is-inside-work-tree`, 15000);
+      if (ping.exitCode === 0) return sandbox;
+    } catch {
+      // Sandbox died during long CI wait — recreate below
+    }
+    if (!recreateSandbox) {
+      throw new Error('E2B Sandbox expired during CI wait and no recreateSandbox handler was provided.');
+    }
+    if (log) {
+      await log(`Re-initializing fresh E2B sandbox on branch "${fixBranch}" for CI fix round...`, 'info');
+    }
+    sandbox = await recreateSandbox(fixBranch);
+    return sandbox;
+  };
 
   if (log) {
     await log(
@@ -208,100 +232,105 @@ const watchAndFixPullRequestCI = async ({
   }
 
   while (true) {
-    if (prisma?.job?.update) {
-      await prisma.job.update({
-        where: { id: jobId },
-        data: { status: 'CI_RUNNING' },
+    let failureDetails = pendingCiFailureDetails;
+    pendingCiFailureDetails = null;
+
+    if (!failureDetails) {
+      if (prisma?.job?.update) {
+        await prisma.job.update({
+          where: { id: jobId },
+          data: { status: 'CI_RUNNING' },
+        });
+      }
+
+      const roundLabel = ciFixRoundsUsed > 0 ? ` [after CI fix ${ciFixRoundsUsed}/${maxRounds}]` : '';
+      const ciStatus = await pollPRCIStatus({
+        token,
+        owner: prOwner,
+        repo: prRepoName,
+        sha: currentSha,
+        branch: fixBranch,
+        jobId,
+        roundLabel,
+        log,
+        prisma,
+        githubService,
+        sleep,
+        pollIntervalMs,
+        initialAppearTimeoutMs,
+        maxWaitMs,
+      });
+
+      // Case 1: Repo has no CI workflows/checks configured
+      if (ciStatus.state === 'NONE') {
+        if (log) {
+          await log(
+            `No GitHub CI checks detected on ${prOwner}/${prRepoName}#${prNumber} after waiting — PR is ready for review.`,
+            'info'
+          );
+        }
+        return { ciPassed: true, ciState: 'NONE', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
+      }
+
+      // Case 2: All CI checks passed!
+      if (ciStatus.state === 'SUCCESS') {
+        if (log) {
+          await log(
+            ciFixRoundsUsed > 0
+              ? `GitHub CI PASSED on PR #${prNumber} after ${ciFixRoundsUsed}/${maxRounds} automated CI fix round(s)!`
+              : `GitHub CI PASSED on PR #${prNumber} (${ciStatus.totalCount} check(s) green)!`,
+            'success'
+          );
+        }
+
+        if (ciFixRoundsUsed > 0 && prNumber && githubService.createIssueComment) {
+          try {
+            await githubService.createIssueComment({
+              token,
+              owner: prOwner,
+              repo: prRepoName,
+              issueNumber: prNumber,
+              body: `All GitHub CI checks are now **green** on commit \`${currentSha.slice(0, 7)}\` after ${ciFixRoundsUsed} automated CI fix round(s).`,
+            });
+          } catch {
+            // Non-fatal PR comment failure
+          }
+        }
+
+        return { ciPassed: true, ciState: 'SUCCESS', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
+      }
+
+      // Case 3: Upstream fork PR waiting for maintainer approval to run Actions
+      if (ciStatus.state === 'ACTION_REQUIRED') {
+        if (log) {
+          await log(
+            `GitHub Actions on ${prOwner}/${prRepoName}#${prNumber} require maintainer approval to run on fork PRs — cannot auto-run CI, leaving PR open.`,
+            'warning'
+          );
+        }
+        return { ciPassed: true, ciState: 'ACTION_REQUIRED', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
+      }
+
+      // Case 4: CI timed out without failures
+      if (ciStatus.state === 'TIMEOUT') {
+        if (log) {
+          await log(
+            `Timed out waiting for GitHub CI checks on PR #${prNumber} (${ciStatus.pendingCount} still pending) — PR remains open.`,
+            'warning'
+          );
+        }
+        return { ciPassed: true, ciState: 'TIMEOUT', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
+      }
+
+      // Case 5: CI FAILED — fetch full diagnostics
+      failureDetails = await githubService.getCIFailureDetails({
+        token,
+        owner: prOwner,
+        repo: prRepoName,
+        sha: currentSha,
+        ciStatus,
       });
     }
-
-    const roundLabel = ciFixRoundsUsed > 0 ? ` [after CI fix ${ciFixRoundsUsed}/${maxRounds}]` : '';
-    const ciStatus = await pollPRCIStatus({
-      token,
-      owner: prOwner,
-      repo: prRepoName,
-      sha: currentSha,
-      branch: fixBranch,
-      jobId,
-      roundLabel,
-      log,
-      prisma,
-      githubService,
-      sleep,
-      pollIntervalMs,
-      initialAppearTimeoutMs,
-      maxWaitMs,
-    });
-
-    // Case 1: Repo has no CI workflows/checks configured
-    if (ciStatus.state === 'NONE') {
-      if (log) {
-        await log(
-          `No GitHub CI checks detected on ${prOwner}/${prRepoName}#${prNumber} after waiting — PR is ready for review.`,
-          'info'
-        );
-      }
-      return { ciPassed: true, ciState: 'NONE', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
-    }
-
-    // Case 2: All CI checks passed!
-    if (ciStatus.state === 'SUCCESS') {
-      if (log) {
-        await log(
-          ciFixRoundsUsed > 0
-            ? `GitHub CI PASSED on PR #${prNumber} after ${ciFixRoundsUsed}/${maxRounds} automated CI fix round(s)!`
-            : `GitHub CI PASSED on PR #${prNumber} (${ciStatus.totalCount} check(s) green)!`,
-          'success'
-        );
-      }
-
-      if (ciFixRoundsUsed > 0 && prNumber && githubService.createIssueComment) {
-        try {
-          await githubService.createIssueComment({
-            token,
-            owner: prOwner,
-            repo: prRepoName,
-            issueNumber: prNumber,
-            body: `All GitHub CI checks are now **green** on commit \`${currentSha.slice(0, 7)}\` after ${ciFixRoundsUsed} automated CI fix round(s).`,
-          });
-        } catch {
-          // Non-fatal PR comment failure
-        }
-      }
-
-      return { ciPassed: true, ciState: 'SUCCESS', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
-    }
-
-    // Case 3: Upstream fork PR waiting for maintainer approval to run Actions
-    if (ciStatus.state === 'ACTION_REQUIRED') {
-      if (log) {
-        await log(
-          `GitHub Actions on ${prOwner}/${prRepoName}#${prNumber} require maintainer approval to run on fork PRs — cannot auto-run CI, leaving PR open.`,
-          'warning'
-        );
-      }
-      return { ciPassed: true, ciState: 'ACTION_REQUIRED', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
-    }
-
-    // Case 4: CI timed out without failures
-    if (ciStatus.state === 'TIMEOUT') {
-      if (log) {
-        await log(
-          `Timed out waiting for GitHub CI checks on PR #${prNumber} (${ciStatus.pendingCount} still pending) — PR remains open.`,
-          'warning'
-        );
-      }
-      return { ciPassed: true, ciState: 'TIMEOUT', roundsUsed: ciFixRoundsUsed, finalSha: currentSha };
-    }
-
-    // Case 5: CI FAILED!
-    const failureDetails = await githubService.getCIFailureDetails({
-      token,
-      owner: prOwner,
-      repo: prRepoName,
-      sha: currentSha,
-      ciStatus,
-    });
 
     if (ciFixRoundsUsed >= maxRounds) {
       const msg = `PR #${prNumber} CI pipeline is still failing after reaching the maximum limit of ${maxRounds} automated fix rounds (${failureDetails.summary}).`;
@@ -324,73 +353,90 @@ const watchAndFixPullRequestCI = async ({
       });
     }
 
+    await ensureSandboxAlive();
+
     let latestAttemptNum = currentAttemptOffset;
-    const fixResult = await runAgent(sandbox, {
-      testCommand: testCmd,
-      initialLogs: failureDetails.logs,
-      verifyFn,
-      issueContext,
-      ciFailureContext: {
-        prNumber,
-        prUrl,
-        round: ciFixRoundsUsed,
-        maxRounds,
-        failedNames: failureDetails.failedNames,
-        failureLogs: failureDetails.logs,
-        originalIssueTitle: issueContext?.issueTitle || '',
-      },
-      onLog: log,
-      onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, modifiedFiles: files }) => {
-        const dbAttemptNumber = currentAttemptOffset + attemptNumber;
-        latestAttemptNum = dbAttemptNumber;
-        if (prisma?.jobAttempt?.create) {
-          await prisma.jobAttempt.create({
-            data: {
-              jobId,
-              attemptNumber: dbAttemptNumber,
-              status: passed ? 'SUCCESS' : 'FAILED',
-              failureType: passed ? null : 'CI_FAILURE',
-              errorSummary: passed ? null : `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${logs.slice(-900)}`,
-              completedAt: new Date(),
-              testRuns: {
-                create: {
-                  totalTests: counts.totalTests,
-                  passedTests: counts.passedTests,
-                  failedTests: counts.failedTests,
-                  skippedTests: counts.skippedTests,
-                  durationMs: runMs,
-                  status: passed ? 'PASSED' : 'FAILED',
+    let fixResult = null;
+    try {
+      fixResult = await runAgent(sandbox, {
+        testCommand: testCmd,
+        initialLogs: failureDetails.logs,
+        verifyFn,
+        issueContext,
+        ciFailureContext: {
+          prNumber,
+          prUrl,
+          round: ciFixRoundsUsed,
+          maxRounds,
+          failedNames: failureDetails.failedNames,
+          failureLogs: failureDetails.logs,
+          originalIssueTitle: issueContext?.issueTitle || '',
+        },
+        onLog: log,
+        onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, failureType, modifiedFiles: files }) => {
+          const dbAttemptNumber = currentAttemptOffset + attemptNumber;
+          latestAttemptNum = dbAttemptNumber;
+          if (prisma?.jobAttempt?.create) {
+            await prisma.jobAttempt.create({
+              data: {
+                jobId,
+                attemptNumber: dbAttemptNumber,
+                status: passed ? 'SUCCESS' : 'FAILED',
+                failureType: passed ? null : failureType || 'CI_FAILURE',
+                errorSummary: passed ? null : `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${logs.slice(-900)}`,
+                completedAt: new Date(),
+                testRuns: {
+                  create: {
+                    totalTests: counts.totalTests,
+                    passedTests: counts.passedTests,
+                    failedTests: counts.failedTests,
+                    skippedTests: counts.skippedTests,
+                    durationMs: runMs,
+                    status: passed ? 'PASSED' : 'FAILED',
+                  },
+                },
+                aiFixes: {
+                  create: files.map((f) => ({
+                    filePath: f.filePath,
+                    description: `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${f.description}`,
+                    status: passed ? 'APPLIED' : 'FAILED',
+                  })),
                 },
               },
-              aiFixes: {
-                create: files.map((f) => ({
-                  filePath: f.filePath,
-                  description: `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${f.description}`,
-                  status: passed ? 'APPLIED' : 'FAILED',
-                })),
-              },
-            },
-          });
-        }
-        if (prisma?.job?.update) {
-          await prisma.job.update({
-            where: { id: jobId },
-            data: { attemptCount: dbAttemptNumber },
-          });
-        }
-      },
-    });
+            });
+          }
+          if (prisma?.job?.update) {
+            await prisma.job.update({
+              where: { id: jobId },
+              data: { attemptCount: dbAttemptNumber },
+            });
+          }
+        },
+      });
+    } catch (agentErr) {
+      currentAttemptOffset = latestAttemptNum;
+      if (log) {
+        await log(
+          `CI fix round ${ciFixRoundsUsed}/${maxRounds} hit an error (${agentErr.message.slice(0, 180)})${ciFixRoundsUsed < maxRounds ? ' — retrying next round...' : '.'}`,
+          'warning'
+        );
+      }
+      if (ciFixRoundsUsed >= maxRounds) {
+        throw new Error(`PR #${prNumber} CI pipeline is still failing after reaching the maximum limit of ${maxRounds} automated fix rounds (${failureDetails.summary}).`);
+      }
+      pendingCiFailureDetails = failureDetails;
+      continue;
+    }
     currentAttemptOffset = latestAttemptNum;
 
     if (!fixResult?.isFixed) {
-      const errMsg = `AI agent could not produce a verified fix for CI failure in round ${ciFixRoundsUsed}/${maxRounds} (${failureDetails.summary}).`;
-      if (log) await log(errMsg, 'error');
+      const errMsg = `AI agent could not verify a local fix in CI round ${ciFixRoundsUsed}/${maxRounds} (${failureDetails.summary}).`;
+      if (log) await log(errMsg, 'warning');
       if (ciFixRoundsUsed >= maxRounds) {
-        throw new Error(`PR #${prNumber} CI pipeline still failing after ${maxRounds} automated fix rounds.`);
+        throw new Error(`PR #${prNumber} CI pipeline is still failing after reaching the maximum limit of ${maxRounds} automated fix rounds (${failureDetails.summary}).`);
       }
-      // Continue loop to allow another round up to maxRounds? Only if git has changes; otherwise re-attempt agent directly
-      // Check if sandbox actually has uncommitted changes we shouldn't push if verification failed
-      throw new Error(errMsg);
+      pendingCiFailureDetails = failureDetails;
+      continue;
     }
 
     if (prisma?.job?.update) {
@@ -407,8 +453,12 @@ const watchAndFixPullRequestCI = async ({
     if (commitRes.exitCode !== 0) {
       const commitErr = (commitRes.stderr || commitRes.stdout || 'nothing to commit').trim();
       const errMsg = `CI fix round ${ciFixRoundsUsed}/${maxRounds} produced no committable changes (${commitErr.slice(0, 160)}).`;
-      if (log) await log(errMsg, 'error');
-      throw new Error(errMsg);
+      if (log) await log(errMsg, 'warning');
+      if (ciFixRoundsUsed >= maxRounds) {
+        throw new Error(`PR #${prNumber} CI pipeline is still failing after reaching the maximum limit of ${maxRounds} automated fix rounds (${failureDetails.summary}).`);
+      }
+      pendingCiFailureDetails = failureDetails;
+      continue;
     }
 
     const shaRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git rev-parse HEAD`);
