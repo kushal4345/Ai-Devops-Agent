@@ -1,10 +1,17 @@
 const { HumanMessage, SystemMessage, AIMessage, ToolMessage } = require('@langchain/core/messages');
+const { DynamicStructuredTool } = require('@langchain/core/tools');
+const { z } = require('zod');
 const {
   parseTestCounts,
   parseDiscoveredIssues,
   compactMessages,
+  createModelPool,
   createGroqModelPool,
+  toGeminiTools,
+  toGeminiPayloadMessages,
+  getUnifiedModelSpecs,
   DEFAULT_GROQ_MODELS,
+  DEFAULT_GEMINI_MODELS,
 } = require('../src/workers/aiAgent');
 
 describe('parseTestCounts', () => {
@@ -182,5 +189,115 @@ describe('createGroqModelPool', () => {
     expect(res.content).toBe('Succeeded after compaction');
     // Second call should have fewer messages after aggressive re-compaction to 1500 tokens
     expect(receivedLengths[1]).toBeLessThan(receivedLengths[0]);
+  });
+});
+
+describe('Gemini native integration & multi-provider pool', () => {
+  test('toGeminiTools sanitizes Zod v4 schemas cleanly for Gemini REST API', () => {
+    const readTool = new DynamicStructuredTool({
+      name: 'read_file',
+      description: 'Read file lines',
+      schema: z.object({
+        path: z.string(),
+        startLine: z.number().int().min(1).default(1),
+      }),
+      func: async () => '',
+    });
+
+    const geminiTools = toGeminiTools([readTool]);
+    expect(geminiTools).toHaveLength(1);
+    const decl = geminiTools[0].functionDeclarations[0];
+    expect(decl.name).toBe('read_file');
+    expect(decl.parameters.$schema).toBeUndefined();
+    expect(decl.parameters.additionalProperties).toBeUndefined();
+    expect(decl.parameters.properties.path.type).toBe('string');
+    expect(decl.parameters.properties.startLine.type).toBe('integer');
+    expect(decl.parameters.properties.startLine.default).toBeUndefined();
+  });
+
+  test('toGeminiPayloadMessages preserves thoughtSignature and groups consecutive tool responses', () => {
+    const messages = [
+      new SystemMessage('You are a coder.'),
+      new HumanMessage('Inspect files'),
+      new AIMessage({
+        content: '',
+        tool_calls: [
+          { id: 'c1', name: 'search_code', args: { pattern: 'foo' } },
+          { id: 'c2', name: 'read_file', args: { path: 'a.js' } },
+        ],
+        additional_kwargs: {
+          gemini_thought_signatures: { c1: 'real_sig_1' },
+        },
+      }),
+      new ToolMessage({ tool_call_id: 'c1', name: 'search_code', content: 'a.js:1:foo' }),
+      new ToolMessage({ tool_call_id: 'c2', name: 'read_file', content: 'const foo = 1;' }),
+    ];
+
+    const payload = toGeminiPayloadMessages(messages);
+    expect(payload.systemInstruction.parts[0].text).toBe('You are a coder.');
+    // user -> model -> user (both functionResponses merged into one user turn)
+    expect(payload.contents).toHaveLength(3);
+    expect(payload.contents[1].role).toBe('model');
+    expect(payload.contents[1].parts[0].thoughtSignature).toBe('real_sig_1');
+    expect(payload.contents[1].parts[1].thoughtSignature).toBe('skip_thought_signature_validator');
+    expect(payload.contents[2].role).toBe('user');
+    expect(payload.contents[2].parts).toHaveLength(2);
+    expect(payload.contents[2].parts[0].functionResponse.name).toBe('search_code');
+    expect(payload.contents[2].parts[1].functionResponse.name).toBe('read_file');
+  });
+
+  test('getUnifiedModelSpecs prioritizes Gemini models before Groq when GEMINI_API_KEY is set', () => {
+    const origGemini = process.env.GEMINI_API_KEY;
+    const origGroq = process.env.GROQ_API_KEY;
+    try {
+      process.env.GEMINI_API_KEY = 'test-gemini-key';
+      process.env.GROQ_API_KEY = 'test-groq-key';
+      const specs = getUnifiedModelSpecs();
+      expect(specs[0].provider).toBe('gemini');
+      expect(specs[0].model).toBe(DEFAULT_GEMINI_MODELS[0]);
+      expect(specs[0].maxInputTokens).toBeGreaterThanOrEqual(12000);
+      expect(specs.some((s) => s.provider === 'groq')).toBe(true);
+    } finally {
+      if (origGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = origGemini;
+      if (origGroq === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = origGroq;
+    }
+  });
+
+  test('fails over from Gemini to Groq and auto-compacts for Groq token budget', async () => {
+    const seen = [];
+    const pool = createModelPool({
+      models: ['gemini-3.5-flash', 'openai/gpt-oss-20b'],
+      modelFactory: (modelName, _tools, spec) => ({
+        invoke: async (msgs) => {
+          seen.push({ modelName, provider: spec.provider, msgCount: msgs.length });
+          if (spec.provider === 'gemini') {
+            const err = new Error('Gemini 429 error: RESOURCE_EXHAUSTED');
+            err.status = 429;
+            throw err;
+          }
+          return new AIMessage('Recovered on Groq fallback');
+        },
+      }),
+    });
+
+    const bulky = 'line\n'.repeat(800);
+    const msgs = [
+      new SystemMessage('Sys'),
+      new HumanMessage('Solve bug'),
+      new AIMessage({ content: '', tool_calls: [{ id: '1', name: 'read_file', args: { path: 'a.js' } }] }),
+      new ToolMessage({ tool_call_id: '1', name: 'read_file', content: bulky }),
+      new AIMessage({ content: '', tool_calls: [{ id: '2', name: 'read_file', args: { path: 'b.js' } }] }),
+      new ToolMessage({ tool_call_id: '2', name: 'read_file', content: bulky }),
+      new AIMessage({ content: '', tool_calls: [{ id: '3', name: 'read_file', args: { path: 'c.js' } }] }),
+      new ToolMessage({ tool_call_id: '3', name: 'read_file', content: bulky }),
+    ];
+
+    const res = await pool.invoke({ messages: msgs, tools: [] });
+    expect(res.content).toBe('Recovered on Groq fallback');
+    expect(seen[0].provider).toBe('gemini');
+    expect(seen[1].provider).toBe('groq');
+    expect(seen[1].msgCount).toBeLessThan(seen[0].msgCount);
   });
 });
