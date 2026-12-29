@@ -786,6 +786,16 @@ const createModelPool = ({
         const actualTokens = response?.usage_metadata?.total_tokens;
         const outTokens = estimateMessageTokens(response);
         recordUsage(spec.id, actualTokens || estTokens + outTokens);
+
+        // Guard against models (e.g. Qwen/Groq) emitting raw <tool_call> XML text instead of structured tool calls
+        if (tools.length > 0 && (!response?.tool_calls || response.tool_calls.length === 0)) {
+          const rawText = extractTextContent(response?.content || "");
+          if (/<tool_call\b|<function\s*=/i.test(rawText)) {
+            const glitchErr = new Error("MALFORMED_FUNCTION_CALL: model emitted raw <tool_call> XML text");
+            glitchErr.status = 400;
+            throw glitchErr;
+          }
+        }
         return response;
       } catch (err) {
         lastErr = err;
@@ -1296,11 +1306,14 @@ const buildAgentGraph = ({
   testCommand,
   startWithDeveloper,
   issueContext,
+  ciFailureContext,
   onLog,
   onAttempt,
   verifyFn,
 }) => {
   const isOssIssueMode = Boolean(issueContext);
+  const isCiRepairMode = Boolean(ciFailureContext);
+  const requireRealChanges = Boolean(isOssIssueMode || isCiRepairMode);
   const modelPool = customModelPool || createModelPool({ temperature: 0.2 });
   const highContext = modelPool.specs?.[0]?.provider === "gemini";
   let loggedPoolInfo = false;
@@ -1426,9 +1439,11 @@ const buildAgentGraph = ({
 
     if (stepInAttempt === 1) {
       await log(
-        isOssIssueMode
-          ? `Open-Source AI agent working on issue (Attempt ${state.attempts + 1}/${MAX_ATTEMPTS})...`
-          : `Developer agent analyzing failures (Attempt ${state.attempts + 1}/${MAX_ATTEMPTS})...`,
+        isCiRepairMode
+          ? `PR CI-Repair agent fixing failed CI checks (CI Round ${ciFailureContext.round}/${ciFailureContext.maxRounds}, Attempt ${state.attempts + 1}/${MAX_ATTEMPTS})...`
+          : isOssIssueMode
+            ? `Open-Source AI agent working on issue (Attempt ${state.attempts + 1}/${MAX_ATTEMPTS})...`
+            : `Developer agent analyzing failures (Attempt ${state.attempts + 1}/${MAX_ATTEMPTS})...`,
         "info"
       );
     }
@@ -1471,7 +1486,18 @@ const buildAgentGraph = ({
     }
     const ledgerNote = ledgerLines.length > 0 ? `\n\nInvestigation ledger:\n${ledgerLines.join("\n")}` : "";
 
-    const systemPrompt = isOssIssueMode
+    const systemPrompt = isCiRepairMode
+      ? new SystemMessage(
+          `You are a senior DevOps & Software Engineer inside ${REPO_DIR} fixing a FAILING GitHub CI pipeline on Pull Request #${ciFailureContext.prNumber || ""} (CI Fix Round ${ciFailureContext.round}/${ciFailureContext.maxRounds}).
+Failed CI checks: ${(ciFailureContext.failedNames || []).join(", ") || "CI workflow"}
+${ciFailureContext.originalIssueTitle ? `Original PR goal (MUST preserve — do NOT revert the original fix): ${ciFailureContext.originalIssueTitle}` : ""}
+
+High-velocity workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch 2-4 independent tool calls in a single turn!):
+1. DIAGNOSE CI LOGS: Read the exact GitHub CI errors, stack traces, linter/type errors, or test failures in the prompt and inspect the pre-localized candidate files first using file_outline / read_file.
+2. FIX ROOT CAUSE: Apply minimal, surgical edits with edit_file to make the failing CI checks pass WITHOUT undoing the original PR fix. Syntax diagnostics run automatically after each edit.
+3. SELF-REVIEW: Call get_git_diff to verify your diff is clean and complete, then stop calling tools and explain concisely what caused CI to fail and how you fixed it.${ledgerNote}${budgetNote}`
+        )
+      : isOssIssueMode
       ? new SystemMessage(
           `You are a senior Open-Source Software Engineer inside ${REPO_DIR}.
 Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on ${issueContext.upstreamFullName || "this repository"}:
@@ -1538,17 +1564,17 @@ Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent 
 
     // Anti-reward-hacking guard: verify real git changes exist on disk (not empty/reverted/no-op)
     let hasRealGitChanges = totalModifiedCount > 0;
-    if (isOssIssueMode && testsPassed && totalModifiedCount > 0) {
+    if (requireRealChanges && testsPassed && totalModifiedCount > 0) {
       const gitCheck = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git status --porcelain`);
       if (gitCheck.exitCode === 0 && !(gitCheck.stdout || "").trim()) {
         hasRealGitChanges = false;
       }
     }
 
-    const passed = isOssIssueMode ? testsPassed && hasRealGitChanges : testsPassed;
+    const passed = requireRealChanges ? testsPassed && hasRealGitChanges : testsPassed;
     const counts = parseTestCounts(logs, testsPassed);
 
-    if (isOssIssueMode && testsPassed && !hasRealGitChanges) {
+    if (requireRealChanges && testsPassed && !hasRealGitChanges) {
       await log(
         `Verification attempt #${attemptNumber}: Checks pass, but no real file changes exist in git diff yet — prompting agent to implement an actual code fix.`,
         "warning"
@@ -1582,7 +1608,7 @@ Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent 
     }
 
     const feedbackMsg =
-      isOssIssueMode && testsPassed && !hasRealGitChanges
+      requireRealChanges && testsPassed && !hasRealGitChanges
         ? "No real code changes exist in git diff yet. Use read_file and edit_file with actual code modifications to implement the fix before stopping."
         : `Verification failed (Attempt ${attemptNumber}, cmd: ${effectiveCmd}). Tail of logs:\n${logs.slice(-1400)}`;
 
@@ -1633,8 +1659,17 @@ Workflow (max ${MAX_TOOL_STEPS_PER_ATTEMPT} turns/attempt — batch independent 
  * Supports both CI test-fix mode and Open-Source issue solving mode.
  */
 const runAgent = async (sandbox, options = {}) => {
-  const { testCommand = "npm test", initialLogs = "", issueContext = null, onLog, onAttempt, verifyFn, modelPool } = options;
-  const startWithDeveloper = Boolean(initialLogs || issueContext);
+  const {
+    testCommand = "npm test",
+    initialLogs = "",
+    issueContext = null,
+    ciFailureContext = null,
+    onLog,
+    onAttempt,
+    verifyFn,
+    modelPool,
+  } = options;
+  const startWithDeveloper = Boolean(initialLogs || issueContext || ciFailureContext);
   const modifiedFiles = new Map();
   const allModifiedFiles = new Map();
 
@@ -1653,32 +1688,41 @@ const runAgent = async (sandbox, options = {}) => {
     testCommand,
     startWithDeveloper,
     issueContext,
+    ciFailureContext,
     onLog,
     onAttempt: wrappedOnAttempt,
     verifyFn,
   });
 
+  const ciLogsText = ciFailureContext?.failureLogs || "";
   const [repoMap, preLocalized] = await Promise.all([
     buildRepoMap(sandbox),
     preLocalizeIssueFiles(sandbox, {
-      title: issueContext?.issueTitle || "",
-      body: issueContext?.issueBody || "",
-      logs: initialLogs,
+      title: ciFailureContext
+        ? `${(ciFailureContext.failedNames || []).join(" ")} ${ciFailureContext.originalIssueTitle || ""}`
+        : issueContext?.issueTitle || "",
+      body: ciFailureContext ? ciLogsText.slice(0, 1500) : issueContext?.issueBody || "",
+      logs: ciFailureContext ? ciLogsText : initialLogs,
       log: onLog ? (m, l) => onLog(m, l) : null,
     }),
   ]);
   const repoMapSection = repoMap ? `\n\nRepository layout (top directories):\n${repoMap}` : "";
   const preLocalizedSection = preLocalized
-    ? `\n\nPre-localized candidate files (ranked by issue keyword hits — inspect these FIRST with file_outline / read_file):\n${preLocalized}`
+    ? `\n\nPre-localized candidate files (ranked by issue/CI keyword hits — inspect these FIRST with file_outline / read_file):\n${preLocalized}`
     : "";
 
   const issueBodyCap = hasGeminiKey() ? 2500 : 1000;
   const baselineCap = hasGeminiKey() ? 1000 : 450;
-  const initialHumanMessage = issueContext
+  const ciLogsCap = hasGeminiKey() ? 6500 : 2000;
+  const initialHumanMessage = ciFailureContext
     ? new HumanMessage(
-        `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, issueBodyCap)}\nBaseline: ${initialLogs.slice(-baselineCap)}${preLocalizedSection}${repoMapSection}`
+        `GitHub CI FAILED on PR #${ciFailureContext.prNumber || ""} (CI Fix Round ${ciFailureContext.round}/${ciFailureContext.maxRounds}).\nFailed checks: ${(ciFailureContext.failedNames || []).join(", ") || "CI workflow"}\n${ciFailureContext.originalIssueTitle ? `Original PR issue: "${ciFailureContext.originalIssueTitle}"\n` : ""}\nGitHub CI Failure Diagnostics:\n${ciLogsText.slice(-ciLogsCap)}${preLocalizedSection}${repoMapSection}`
       )
-    : new HumanMessage(`Tests failed:\n${initialLogs.slice(hasGeminiKey() ? -2500 : -1100)}${preLocalizedSection}${repoMapSection}`);
+    : issueContext
+      ? new HumanMessage(
+          `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, issueBodyCap)}\nBaseline: ${initialLogs.slice(-baselineCap)}${preLocalizedSection}${repoMapSection}`
+        )
+      : new HumanMessage(`Tests failed:\n${initialLogs.slice(hasGeminiKey() ? -2500 : -1100)}${preLocalizedSection}${repoMapSection}`);
 
   const initialState = {
     sandbox,
@@ -1696,15 +1740,18 @@ const runAgent = async (sandbox, options = {}) => {
     description,
   }));
 
-  // Extract the agent's final explanation for PR & issue comment
+  // Extract the agent's final explanation for PR & issue comment (stripping any leaked tool-call XML)
   let issueSummary = "";
   const msgs = finalState.messages || [];
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
     if (getMessageType(m) === "ai" && (!m.tool_calls || m.tool_calls.length === 0)) {
-      const text = extractTextContent(m.content).trim();
-      if (text) {
-        issueSummary = text;
+      const cleaned = extractTextContent(m.content)
+        .replace(/<tool_call\b[\s\S]*?<\/tool_call>/gi, "")
+        .replace(/<function\s*=[\s\S]*?<\/function>/gi, "")
+        .trim();
+      if (cleaned && !/<tool_call\b|<function\s*=/i.test(cleaned)) {
+        issueSummary = cleaned;
         break;
       }
     }

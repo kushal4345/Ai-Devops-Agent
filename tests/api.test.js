@@ -92,14 +92,24 @@ describe('Backend API', () => {
     expect(res.body.status).toBe('QUEUED');
   });
 
-  test('GET /api/jobs/:jobId returns job with parsed Redis logs', async () => {
+  test('GET /api/jobs/:jobId returns job with parsed Redis logs and serialized BigInt ciRuns', async () => {
     prisma.job.findFirst.mockResolvedValueOnce({
       id: 'job-1',
-      status: 'TESTING',
+      status: 'CI_RUNNING',
       branch: 'main',
       repository: { name: 'demo', fullName: 'user/demo', htmlUrl: 'https://github.com/user/demo' },
       jobAttempts: [],
-      ciRuns: [],
+      ciRuns: [
+        {
+          id: 'ci-1',
+          jobId: 'job-1',
+          githubRunId: BigInt('9876543210123'),
+          workflowName: 'CI Pipeline',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          branch: 'autoops/fix-1',
+        },
+      ],
     });
 
     const res = await request(app)
@@ -109,6 +119,8 @@ describe('Backend API', () => {
     expect(res.status).toBe(200);
     expect(res.body.logs).toHaveLength(1);
     expect(res.body.logs[0].message).toBe('Test log');
+    expect(res.body.ciRuns).toHaveLength(1);
+    expect(res.body.ciRuns[0].githubRunId).toBe('9876543210123');
   });
 
   test('POST /api/jobs validates OSS_SOLVE_ISSUE requires issueTitle or issueBody', async () => {

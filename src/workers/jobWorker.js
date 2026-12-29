@@ -14,6 +14,7 @@ const {
   createIssueComment,
   createIssue,
 } = require('../services/githubService');
+const { watchAndFixPullRequestCI } = require('./ciMonitor');
 
 const LOG_TTL_SECONDS = 60 * 60 * 24; // 24 hours
 
@@ -508,6 +509,7 @@ const jobWorker = new Worker(
 
           let modifiedFiles = [];
           let issueSummary = '';
+          let latestAttemptNumber = 1;
 
           // In OSS_SOLVE_ISSUE mode we ALWAYS run the agent to solve the requested issue.
           // In CI_FIX mode we only run the agent if initial tests failed.
@@ -541,6 +543,7 @@ const jobWorker = new Worker(
               onLog: (msg, level) => appendJobLog(jobId, msg, level),
               onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, modifiedFiles: files }) => {
                 const dbAttemptNumber = attemptOffset + attemptNumber;
+                latestAttemptNumber = dbAttemptNumber;
                 await prisma.jobAttempt.create({
                   data: {
                     jobId,
@@ -732,6 +735,33 @@ const jobWorker = new Worker(
                 });
 
                 await appendJobLog(jobId, `Pull Request created: ${pr.html_url}`, 'success');
+
+                // Post-PR Closed-Loop CI Watch & Auto-Fix (up to 5 rounds):
+                // Monitor GitHub Actions / Check Runs on the PR; if CI fails, diagnose logs,
+                // fix the code, commit & push to the same PR branch, and re-check CI until green or limit (5) reached.
+                await watchAndFixPullRequestCI({
+                  sandbox,
+                  jobId,
+                  token,
+                  prOwner,
+                  prRepoName,
+                  prNumber: pr.number,
+                  prUrl: pr.html_url,
+                  fixBranch,
+                  initialSha: commitSha,
+                  testCmd,
+                  verifyFn,
+                  issueContext: isOssSolve
+                    ? {
+                        upstreamFullName: dbJob.upstreamFullName || repo.fullName,
+                        issueNumber: dbJob.issueNumber,
+                        issueTitle: dbJob.issueTitle,
+                        issueBody: dbJob.issueBody,
+                      }
+                    : null,
+                  attemptOffset: latestAttemptNumber,
+                  log: (msg, level) => appendJobLog(jobId, msg, level),
+                });
               } else {
                 const pushErr = (pushRes.stderr || pushRes.stdout || 'Unknown git push error').replace(
                   /x-access-token:[^@]+@/g,

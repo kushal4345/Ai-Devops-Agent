@@ -163,7 +163,15 @@ const getJobStatus = async (req, res) => {
       console.error('[JobController] Failed to read Redis logs:', redisErr.message);
     }
 
-    return res.json({ ...job, logs });
+    // Convert Prisma BigInt githubRunId to string so Express res.json() never throws on BigInt serialization
+    const serializedCiRuns = Array.isArray(job.ciRuns)
+      ? job.ciRuns.map((run) => ({
+          ...run,
+          githubRunId: run.githubRunId != null ? String(run.githubRunId) : null,
+        }))
+      : [];
+
+    return res.json({ ...job, ciRuns: serializedCiRuns, logs });
   } catch (err) {
     console.error('[JobController] Error fetching job status:', err);
     return res.status(500).json({ error: 'Failed to fetch job status.' });

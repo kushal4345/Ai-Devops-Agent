@@ -904,6 +904,53 @@
   white-space: pre-wrap;
 }
 
+.ci-runs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.85rem;
+}
+
+.ci-run-card {
+  background: var(--studio-surface);
+  border: 1px solid var(--studio-border);
+  border-radius: 12px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.ci-run-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.ci-run-name {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--studio-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ci-run-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.78rem;
+  color: var(--studio-ink-muted);
+}
+
+.ci-run-meta code {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--studio-ink-2);
+}
+
 @media (max-width: 768px) {
   .tracker-nav {
     grid-template-columns: auto 1fr;

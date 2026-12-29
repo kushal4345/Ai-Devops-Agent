@@ -24,7 +24,8 @@ import {
 } from 'lucide-react';
 import './JobTracker.css';
 
-const STAGES = ['QUEUED', 'CLONING', 'ANALYZING', 'TESTING', 'FIXING', 'VERIFYING', 'SUCCESS'];
+const STAGES = ['QUEUED', 'CLONING', 'ANALYZING', 'TESTING', 'FIXING', 'VERIFYING', 'CI_RUNNING', 'SUCCESS'];
+const FIND_STAGES = ['QUEUED', 'CLONING', 'ANALYZING', 'TESTING', 'FIXING', 'VERIFYING', 'SUCCESS'];
 
 const STAGE_LABELS = {
   CI_FIX: {
@@ -34,6 +35,7 @@ const STAGE_LABELS = {
     TESTING: 'Testing',
     FIXING: 'AI Fixing',
     VERIFYING: 'Push & PR',
+    CI_RUNNING: 'CI Watch',
     SUCCESS: 'Done',
   },
   OSS_SOLVE_ISSUE: {
@@ -43,6 +45,7 @@ const STAGE_LABELS = {
     TESTING: 'Baseline',
     FIXING: 'Solving',
     VERIFYING: 'PR & Comment',
+    CI_RUNNING: 'CI Watch',
     SUCCESS: 'Done',
   },
   OSS_FIND_ISSUE: {
@@ -198,10 +201,12 @@ export default function JobTracker() {
   const isOssSolve = jobType === 'OSS_SOLVE_ISSUE';
   const isOssFind = jobType === 'OSS_FIND_ISSUE';
   const isFailed = job.status === 'FAILED' || job.status === 'CANCELLED';
-  const currentStageIndex = STAGES.indexOf(job.status);
+  const activeStages = isOssFind ? FIND_STAGES : STAGES;
+  const currentStageIndex = activeStages.indexOf(job.status);
   const isTerminal = job.status === 'SUCCESS' || isFailed;
   const logs = Array.isArray(job.logs) ? job.logs : [];
   const attempts = Array.isArray(job.jobAttempts) ? job.jobAttempts : [];
+  const ciRuns = Array.isArray(job.ciRuns) ? job.ciRuns : [];
   const discoveredIssues = Array.isArray(job.discoveredIssues) ? job.discoveredIssues : [];
   const labels = STAGE_LABELS[jobType] || STAGE_LABELS.CI_FIX;
 
@@ -296,14 +301,14 @@ export default function JobTracker() {
 
         {/* Pipeline Stepper */}
         <div className="stepper-container">
-          {STAGES.map((stage, index) => {
+          {activeStages.map((stage, index) => {
             let stateClass = 'pending';
             let label = labels[stage] || stage;
 
             if (job.status === 'SUCCESS') {
               stateClass = 'completed';
             } else if (isFailed) {
-              if (index === STAGES.length - 1) {
+              if (index === activeStages.length - 1) {
                 stateClass = 'failed';
                 label = job.status;
               } else if (currentStageIndex !== -1 && index < currentStageIndex) {
@@ -329,7 +334,7 @@ export default function JobTracker() {
                   )}
                 </div>
                 <div className="step-label">{label}</div>
-                {index < STAGES.length - 1 && <div className="step-connector" />}
+                {index < activeStages.length - 1 && <div className="step-connector" />}
               </div>
             );
           })}
@@ -610,6 +615,42 @@ export default function JobTracker() {
             {!isTerminal && <div className="blinking-cursor" />}
           </div>
         </div>
+
+        {/* GitHub CI Pipeline Runs (Post-PR Watch & Auto-Fix Loop) */}
+        {ciRuns.length > 0 && (
+          <div className="attempts-section">
+            <h2 className="attempts-title">GitHub CI Pipeline Runs ({ciRuns.length})</h2>
+            <div className="ci-runs-grid">
+              {ciRuns.map((run) => {
+                const outcome = (run.conclusion || run.status || 'PENDING').toLowerCase();
+                const badgeClass =
+                  outcome === 'success'
+                    ? 'success'
+                    : outcome === 'failure'
+                      ? 'failed'
+                      : 'running';
+                return (
+                  <div key={run.id} className="ci-run-card">
+                    <div className="ci-run-top">
+                      <span className="ci-run-name">{run.workflowName}</span>
+                      <span className={`attempt-badge ${badgeClass}`}>
+                        {run.conclusion || run.status}
+                      </span>
+                    </div>
+                    <div className="ci-run-meta">
+                      <code>{run.branch}</code>
+                      {run.completedAt && (
+                        <span>
+                          &middot; {new Date(run.completedAt).toLocaleTimeString()}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Attempt History & AI Fixes */}
         {attempts.length > 0 && (
