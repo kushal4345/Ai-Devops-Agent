@@ -741,10 +741,10 @@ describe('runAgent end-to-end ToolNode execution', () => {
     const mockSandbox = {
       commands: {
         run: async (cmd) => {
-          if (cmd.includes('cat "/home/user/repo/apps/api/issue.py"')) {
+          if (cmd.includes('cat ') && cmd.includes('/home/user/repo/apps/api/issue.py')) {
             return { exitCode: 0, stdout: files['/home/user/repo/apps/api/issue.py'], stderr: '' };
           }
-          if (cmd.includes('cat "/home/user/repo/apps/web/store.ts"')) {
+          if (cmd.includes('cat ') && cmd.includes('/home/user/repo/apps/web/store.ts')) {
             return { exitCode: 0, stdout: files['/home/user/repo/apps/web/store.ts'], stderr: '' };
           }
           if (cmd.includes('git status --porcelain')) {

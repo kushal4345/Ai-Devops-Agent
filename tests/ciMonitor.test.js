@@ -217,7 +217,7 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
       failedNames: ['Unit Tests'],
     });
     // Pushed twice + posted 2 fix comments + 1 final green comment
-    expect(sandbox.commandsLog.filter((c) => c.includes('git push origin'))).toHaveLength(2);
+    expect(sandbox.commandsLog.filter((c) => /git(?:\s+-c\s+\S+)*\s+push origin/.test(c))).toHaveLength(2);
     expect(githubService.createIssueComment).toHaveBeenCalledTimes(3);
     // Attempt numbers continued cleanly from offset 2 -> 3 and 4
     expect(prisma.jobAttempt.create.mock.calls[0][0].data.attemptNumber).toBe(3);
@@ -281,7 +281,7 @@ describe('PR CI Watch & Auto-Fix Loop (ciMonitor)', () => {
     ).rejects.toThrow(/maximum limit of 5 automated fix rounds/i);
 
     expect(runAgent).toHaveBeenCalledTimes(5);
-    expect(sandbox.commandsLog.filter((c) => c.includes('git push origin'))).toHaveLength(5);
+    expect(sandbox.commandsLog.filter((c) => /git(?:\s+-c\s+\S+)*\s+push origin/.test(c))).toHaveLength(5);
     // Checked initial SHA + 5 pushed fix SHAs = 6 CI polls total
     expect(githubService.getCombinedCIStatus).toHaveBeenCalledTimes(6);
   });

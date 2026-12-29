@@ -1,6 +1,13 @@
 const defaultPrisma = require('../utils/prismaClient');
 const defaultGithubService = require('../services/githubService');
 const { runAgent: defaultRunAgent, runSandboxCommand, REPO_DIR } = require('./aiAgent');
+const {
+  shellQuote,
+  validateGitRef,
+  redactSecrets,
+  gitCommitWithFile,
+  runAuthenticatedGit,
+} = require('../utils/shellSafety');
 
 const DEFAULT_MAX_CI_FIX_ROUNDS = Math.max(1, parseInt(process.env.MAX_CI_FIX_ROUNDS || '5', 10) || 5);
 const DEFAULT_CI_POLL_INTERVAL_MS = Math.max(1000, parseInt(process.env.CI_POLL_INTERVAL_MS || '15000', 10) || 15000);
@@ -446,10 +453,14 @@ const watchAndFixPullRequestCI = async ({
       });
     }
 
-    await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git add -A`);
-    const safeCheckList = (failureDetails.failedNames || []).join(', ').replace(/"/g, "'").slice(0, 50);
+    await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git add -A`);
+    const safeCheckList = (failureDetails.failedNames || [])
+      .join(', ')
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 60);
     const ciCommitMsg = `fix(ci): resolve ${safeCheckList || 'CI failure'} (round ${ciFixRoundsUsed}/${maxRounds})`;
-    const commitRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git commit -m "${ciCommitMsg}"`);
+    const commitRes = await gitCommitWithFile(sandbox, REPO_DIR, ciCommitMsg, runSandboxCommand);
     if (commitRes.exitCode !== 0) {
       const commitErr = (commitRes.stderr || commitRes.stdout || 'nothing to commit').trim();
       const errMsg = `CI fix round ${ciFixRoundsUsed}/${maxRounds} produced no committable changes (${commitErr.slice(0, 160)}).`;
@@ -461,21 +472,24 @@ const watchAndFixPullRequestCI = async ({
       continue;
     }
 
-    const shaRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git rev-parse HEAD`);
+    const shaRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git rev-parse HEAD`);
     const newSha = (shaRes.stdout || '').trim();
 
+    const safeFixBranch = validateGitRef(fixBranch);
     if (log) {
       await log(
-        `Pushing CI fix commit ${newSha.slice(0, 7)} (round ${ciFixRoundsUsed}/${maxRounds}) to branch "${fixBranch}"...`,
+        `Pushing CI fix commit ${newSha.slice(0, 7)} (round ${ciFixRoundsUsed}/${maxRounds}) to branch "${safeFixBranch}"...`,
         'info'
       );
     }
-    const pushRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git push origin "${fixBranch}"`);
+    const pushRes = await runAuthenticatedGit(sandbox, {
+      repoDir: REPO_DIR,
+      args: ['push', 'origin', safeFixBranch],
+      token,
+      runCmd: runSandboxCommand,
+    });
     if (pushRes.exitCode !== 0) {
-      const pushErr = (pushRes.stderr || pushRes.stdout || 'Unknown git push error').replace(
-        /x-access-token:[^@]+@/g,
-        'x-access-token:***@'
-      );
+      const pushErr = redactSecrets(pushRes.stderr || pushRes.stdout || 'Unknown git push error', [token]);
       throw new Error(`Failed to push CI fix commit on round ${ciFixRoundsUsed}/${maxRounds}: ${pushErr.slice(0, 200)}`);
     }
 

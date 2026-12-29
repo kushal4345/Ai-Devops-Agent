@@ -15,6 +15,14 @@ const {
   createIssue,
 } = require('../services/githubService');
 const { watchAndFixPullRequestCI } = require('./ciMonitor');
+const {
+  shellQuote,
+  validateGitRef,
+  redactSecrets,
+  gitCommitWithFile,
+  stripRemoteToken,
+  runAuthenticatedGit,
+} = require('../utils/shellSafety');
 
 const LOG_TTL_SECONDS = 60 * 60 * 24; // 24 hours
 
@@ -166,16 +174,16 @@ while (dir.startsWith('${REPO_DIR}') && dir !== '${REPO_DIR}') {
       } catch { }
 
       if (scopedPkg?.name && packageManager === 'pnpm') {
-        const scopedCmd = `CI=true pnpm --filter "${scopedPkg.name}" test`;
+        const scopedCmd = `CI=true pnpm --filter ${shellQuote(scopedPkg.name)} test`;
         await log(`Monorepo detected — running scoped package test (${scopedCmd})...`, 'info');
-        const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${scopedCmd}`);
+        const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${scopedCmd}`);
         return { execution, command: scopedCmd };
       }
       if (scopedPkg?.dir) {
         const relDir = scopedPkg.dir.replace(`${REPO_DIR}/`, '');
-        const scopedCmd = `cd "${relDir}" && CI=true ${packageManager} test`;
+        const scopedCmd = `cd ${shellQuote(relDir)} && CI=true ${packageManager} test`;
         await log(`Monorepo detected — running scoped package test (${scopedCmd})...`, 'info');
-        const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${scopedCmd}`);
+        const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${scopedCmd}`);
         return { execution, command: scopedCmd };
       }
     }
@@ -186,7 +194,7 @@ while (dir.startsWith('${REPO_DIR}') && dir !== '${REPO_DIR}') {
     const pyFiles = modifiedFiles.filter((f) => /\.py$/i.test(f));
 
     if (pyFiles.length > 0) {
-      const quotedPy = pyFiles.map((f) => `"${f}"`).join(' ');
+      const quotedPy = pyFiles.map((f) => shellQuote(f)).join(' ');
       // Real compile check + AST unused-import check on added imports + ruff/flake8 if available in sandbox
       const pyAstUnusedCheck = `python3 -c '
 import ast, subprocess, sys
@@ -220,24 +228,24 @@ if errs:
 ' ${quotedPy}`;
       const checkCmd = `python3 -m py_compile ${quotedPy} && ${pyAstUnusedCheck} && (command -v ruff >/dev/null 2>&1 && ruff check ${quotedPy} || true)`;
       await log(`Running Python syntax & lint check on modified files (${pyFiles.join(', ')})...`, 'info');
-      const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${checkCmd}`);
+      const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${checkCmd}`);
       return { execution, command: `py_compile + unused-import/lint check (${pyFiles.join(', ')})` };
     }
 
     if (jsFiles.length > 0) {
-      const checkCmd = jsFiles.map((f) => `node --check "${f}"`).join(' && ');
+      const checkCmd = jsFiles.map((f) => `node --check ${shellQuote(f)}`).join(' && ');
       await log(`Running syntax check on modified JS files (${checkCmd})...`, 'info');
-      const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${checkCmd}`);
+      const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${checkCmd}`);
       return { execution, command: checkCmd };
     }
 
     if (tsFiles.length > 0) {
-      const quotedTs = tsFiles.map((f) => `"${f}"`).join(' ');
-      const eslintCheck = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && test -x ./node_modules/.bin/eslint`);
+      const quotedTs = tsFiles.map((f) => shellQuote(f)).join(' ');
+      const eslintCheck = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && test -x ./node_modules/.bin/eslint`);
       if (eslintCheck.exitCode === 0) {
         const lintCmd = `./node_modules/.bin/eslint ${quotedTs}`;
         await log(`Running ESLint on modified TypeScript files (${tsFiles.join(', ')})...`, 'info');
-        const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${lintCmd}`);
+        const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${lintCmd}`);
         return { execution, command: lintCmd };
       }
     }
@@ -288,10 +296,9 @@ const jobWorker = new Worker(
       }
 
       const token = repo.user?.githubAccessToken;
+      const safeBranch = validateGitRef(branch);
       const encodedFullName = repo.fullName.split('/').map(encodeURIComponent).join('/');
-      const cloneUrl = token
-        ? `https://x-access-token:${token}@github.com/${encodedFullName}.git`
-        : `${encodeURI(repo.htmlUrl)}.git`;
+      const cleanCloneUrl = `https://github.com/${encodedFullName}.git`;
 
       await appendJobLog(
         jobId,
@@ -305,40 +312,44 @@ const jobWorker = new Worker(
       }, 2 * 60 * 1000);
       if (typeof sandboxHeartbeat.unref === 'function') sandboxHeartbeat.unref();
 
-      const gitAuthor = repo.user?.username || 'AutoOps AI';
+      const gitAuthor = String(repo.user?.username || 'AutoOps AI').replace(/[\r\n]/g, '');
+      const gitEmail = `${gitAuthor.replace(/[^a-zA-Z0-9._-]/g, '') || 'autoops'}@users.noreply.github.com`;
       const recreateSandboxForBranch = async (targetBranch) => {
+        const safeTargetBranch = validateGitRef(targetBranch);
         try {
           await sandbox.kill();
         } catch {}
         const fresh = await Sandbox.create({ timeoutMs: SANDBOX_TIMEOUT_MS });
         sandbox = fresh;
-        const reClone = await runSandboxCommand(
-          fresh,
-          `git clone --depth 1 --branch "${targetBranch}" --single-branch "${cloneUrl}" ${REPO_DIR}`
-        );
+        const reClone = await runAuthenticatedGit(fresh, {
+          args: ['clone', '--depth', '1', '--branch', safeTargetBranch, '--single-branch', cleanCloneUrl, REPO_DIR],
+          token,
+          runCmd: runSandboxCommand,
+        });
         if (reClone.exitCode !== 0) {
-          throw new Error(`Could not re-clone branch ${targetBranch} into fresh sandbox.`);
+          throw new Error(`Could not re-clone branch ${safeTargetBranch} into fresh sandbox.`);
         }
+        await stripRemoteToken(fresh, REPO_DIR, cleanCloneUrl, runSandboxCommand);
         await runSandboxCommand(
           fresh,
-          `cd ${REPO_DIR} && git config user.name "${gitAuthor}" && git config user.email "${gitAuthor}@users.noreply.github.com"`
+          `cd ${shellQuote(REPO_DIR)} && git config user.name ${shellQuote(gitAuthor)} && git config user.email ${shellQuote(gitEmail)}`
         );
         return fresh;
       };
 
       try {
-        await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${branch}, shallow)...`);
-        const cloneRes = await runSandboxCommand(
-          sandbox,
-          `git clone --depth 1 --branch "${branch}" --single-branch "${cloneUrl}" ${REPO_DIR}`
-        );
+        await appendJobLog(jobId, `Cloning ${repo.fullName} (branch: ${safeBranch}, shallow)...`);
+        const cloneRes = await runAuthenticatedGit(sandbox, {
+          args: ['clone', '--depth', '1', '--branch', safeBranch, '--single-branch', cleanCloneUrl, REPO_DIR],
+          token,
+          runCmd: runSandboxCommand,
+        });
         if (cloneRes.exitCode !== 0) {
-          const safeErr = (cloneRes.stderr || cloneRes.stdout || 'Unknown git clone error').replace(
-            /x-access-token:[^@]+@/g,
-            'x-access-token:***@'
-          );
+          const safeErr = redactSecrets(cloneRes.stderr || cloneRes.stdout || 'Unknown git clone error', [token]);
           throw new Error(`Git clone failed: ${safeErr}`);
         }
+        // Always ensure origin URL inside sandbox has NO embedded credentials
+        await stripRemoteToken(sandbox, REPO_DIR, cleanCloneUrl, runSandboxCommand);
 
         await prisma.job.update({
           where: { id: jobId },
@@ -681,32 +692,35 @@ const jobWorker = new Worker(
                 : `autoops/oss-${slugPart ? `${slugPart}-` : ''}${shortJobId}`
               : `autoops/fix-${jobId.slice(0, 8)}`;
 
-            await appendJobLog(jobId, `Creating branch "${fixBranch}", committing fixes, and pushing to ${repo.fullName}...`);
+            const safeFixBranch = validateGitRef(fixBranch);
+            await appendJobLog(jobId, `Creating branch "${safeFixBranch}", committing fixes, and pushing to ${repo.fullName}...`);
 
             await runSandboxCommand(
               sandbox,
-              `cd ${REPO_DIR} && git config user.name "${gitAuthor}" && git config user.email "${gitAuthor}@users.noreply.github.com"`
+              `cd ${shellQuote(REPO_DIR)} && git config user.name ${shellQuote(gitAuthor)} && git config user.email ${shellQuote(gitEmail)}`
             );
-            await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git checkout -b "${fixBranch}"`);
-            await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git add -A`);
+            await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git checkout -b ${shellQuote(safeFixBranch)}`);
+            await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git add -A`);
 
-            const safeCommitTitle = (dbJob.issueTitle || 'resolve failing tests').replace(/"/g, "'").slice(0, 72);
+            const safeCommitTitle = String(dbJob.issueTitle || 'resolve failing tests').replace(/[\r\n]+/g, ' ').trim().slice(0, 72);
             const commitMessage = isOssSolve
               ? dbJob.issueNumber
                 ? `fix: resolve #${dbJob.issueNumber} - ${safeCommitTitle}`
                 : `fix: ${safeCommitTitle}`
               : 'fix: resolve failing tests via AutoOps AI';
 
-            const commitRes = await runSandboxCommand(
-              sandbox,
-              `cd ${REPO_DIR} && git commit -m "${commitMessage}"`
-            );
+            const commitRes = await gitCommitWithFile(sandbox, REPO_DIR, commitMessage, runSandboxCommand);
 
             if (commitRes.exitCode === 0) {
-              const shaRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git rev-parse HEAD`);
+              const shaRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git rev-parse HEAD`);
               const commitSha = (shaRes.stdout || '').trim();
 
-              const pushRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git push origin "${fixBranch}"`);
+              const pushRes = await runAuthenticatedGit(sandbox, {
+                repoDir: REPO_DIR,
+                args: ['push', 'origin', safeFixBranch],
+                token,
+                runCmd: runSandboxCommand,
+              });
               if (pushRes.exitCode === 0) {
                 const [forkOwner, forkRepoName] = repo.fullName.split('/');
                 const useUpstreamPr = isOssSolve && dbJob.targetPrRepo !== 'fork' && dbJob.upstreamFullName;
@@ -838,10 +852,7 @@ const jobWorker = new Worker(
                   log: (msg, level) => appendJobLog(jobId, msg, level),
                 });
               } else {
-                const pushErr = (pushRes.stderr || pushRes.stdout || 'Unknown git push error').replace(
-                  /x-access-token:[^@]+@/g,
-                  'x-access-token:***@'
-                );
+                const pushErr = redactSecrets(pushRes.stderr || pushRes.stdout || 'Unknown git push error', [token]);
                 await appendJobLog(jobId, `Failed to push fix branch: ${pushErr}`, 'error');
                 if (isOssSolve) {
                   throw new Error(`Could not push fix branch to GitHub: ${pushErr.slice(0, 200)}`);

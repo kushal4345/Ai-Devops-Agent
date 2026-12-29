@@ -5,6 +5,11 @@ const { ToolNode } = require("@langchain/langgraph/prebuilt");
 const { z } = require("zod");
 const axios = require("axios");
 const { HumanMessage, SystemMessage, ToolMessage, AIMessage } = require("@langchain/core/messages");
+const {
+  shellQuote,
+  UNTRUSTED_DATA_SECURITY_RULE,
+  wrapUntrustedData,
+} = require("../utils/shellSafety");
 
 const MAX_ATTEMPTS = 5;
 const REPO_DIR = "/home/user/repo";
@@ -991,7 +996,7 @@ const buildRepoMap = async (sandbox) => {
   try {
     const res = await runSandboxCommand(
       sandbox,
-      `find "${REPO_DIR}" -maxdepth 3 -type d -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -path '*/migrations*' -not -path '*/locales*' | sed 's|^${REPO_DIR}/||' | grep -v '^${REPO_DIR}$' | sort | head -n 65`
+      `find ${shellQuote(REPO_DIR)} -maxdepth 3 -type d -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -path '*/migrations*' -not -path '*/locales*' | sed 's|^${REPO_DIR}/||' | grep -v '^${REPO_DIR}$' | sort | head -n 65`
     );
     const out = (res.stdout || "").trim();
     return out ? out.slice(0, 1600) : "";
@@ -1091,11 +1096,11 @@ const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = ""
   const topSignals = signals.slice(0, 6);
   await Promise.all(
     topSignals.map(async (sig) => {
-      const safe = sig.replace(/'/g, "'\\''").replace(/[*?[\]]/g, "");
-      if (!safe) return;
+      const cleanedSig = sig.replace(/[*?[\]]/g, "");
+      if (!cleanedSig) return;
 
       // Content search (first 20 files with 1 matching line each)
-      const grepCmd = `grep -rn -I -m 1 ${excludes} -F '${safe}' "${REPO_DIR}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 20`;
+      const grepCmd = `grep -rn -I -m 1 ${excludes} -F ${shellQuote(cleanedSig)} ${shellQuote(REPO_DIR)} 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 20`;
       const grepRes = await runSandboxCommand(sandbox, grepCmd, 15000);
       for (const line of (grepRes.stdout || "").split("\n")) {
         const trimmed = line.trim();
@@ -1120,8 +1125,8 @@ const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = ""
       }
 
       // Filename match bonus (only for single-word tokens)
-      if (!safe.includes(" ") && safe.length >= 4) {
-        const findCmd = `find "${REPO_DIR}" -maxdepth 6 -type f -iname '*${safe}*' -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.md' 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 12`;
+      if (!cleanedSig.includes(" ") && cleanedSig.length >= 4) {
+        const findCmd = `find ${shellQuote(REPO_DIR)} -maxdepth 6 -type f -iname ${shellQuote(`*${cleanedSig}*`)} -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.md' 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 12`;
         const findRes = await runSandboxCommand(sandbox, findCmd, 10000);
         for (const f of (findRes.stdout || "").split("\n")) {
           const relPath = f.trim();
@@ -1193,6 +1198,8 @@ const reviewPatchWithCritic = async ({ modelPool, issueContext, diffText, modifi
     `You are a strict Principal Software Engineer reviewing a Pull Request diff before it is opened.
 Decide whether the diff is a COMPLETE, SAFE, PRODUCTION-READY fix for the reported issue — NOT a half-baked or wrong-layer patch.
 
+${UNTRUSTED_DATA_SECURITY_RULE}
+
 Check ALL 5 criteria:
 1. RIGHT LAYER: Did it edit the actual code path users hit (e.g. Web App API vs external public API; BOTH frontend AND backend if the issue mentions UI/browser symptoms like "Frontend re-renders back" alongside backend state)?
 2. SECURITY & PERMISSIONS: Are authorization / membership / tenant / workspace checks enforced for any newly writable or cross-resource field?
@@ -1208,10 +1215,11 @@ OR if incomplete/unsafe/wrong-layer:
 
   const userPrompt = new HumanMessage(
     [
-      `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: ${issueContext.issueTitle || "Issue"}`,
-      `Description:\n${(issueContext.issueBody || "").slice(0, 2000)}`,
+      `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}:`,
+      wrapUntrustedData("issue_title", issueContext.issueTitle || "Issue"),
+      wrapUntrustedData("issue_body", (issueContext.issueBody || "").slice(0, 2000)),
       `Modified files: ${modifiedFiles.join(", ") || "(none)"}`,
-      `Actual git diff:\n${diffText.slice(0, 7500)}`,
+      wrapUntrustedData("git_diff", diffText.slice(0, 7500)),
     ].join("\n\n")
   );
 
@@ -1249,17 +1257,17 @@ OR if incomplete/unsafe/wrong-layer:
  */
 const runQuickDiagnostics = async (sandbox, targetPath) => {
   if (/\.py$/i.test(targetPath)) {
-    const res = await runSandboxCommand(sandbox, `python3 -m py_compile "${targetPath}" 2>&1`, 15000);
+    const res = await runSandboxCommand(sandbox, `python3 -m py_compile ${shellQuote(targetPath)} 2>&1`, 15000);
     return res.exitCode === 0 ? { ok: true } : { ok: false, error: (res.stdout || res.stderr || "Python syntax error").trim().slice(0, 400) };
   }
   if (/\.(js|mjs|cjs)$/i.test(targetPath)) {
-    const res = await runSandboxCommand(sandbox, `node --check "${targetPath}" 2>&1`, 15000);
+    const res = await runSandboxCommand(sandbox, `node --check ${shellQuote(targetPath)} 2>&1`, 15000);
     return res.exitCode === 0 ? { ok: true } : { ok: false, error: (res.stdout || res.stderr || "JS syntax error").trim().slice(0, 400) };
   }
   if (/\.json$/i.test(targetPath)) {
     const res = await runSandboxCommand(
       sandbox,
-      `node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" "${targetPath}" 2>&1`,
+      `node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" ${shellQuote(targetPath)} 2>&1`,
       15000
     );
     return res.exitCode === 0 ? { ok: true } : { ok: false, error: (res.stdout || res.stderr || "Invalid JSON").trim().slice(0, 400) };
@@ -1296,14 +1304,14 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       const target = resolveRepoPath(path);
       const rel = target.replace(`${REPO_DIR}/`, "");
       if (log) await log(`Tool: file_outline("${rel}")`, "info");
-      const countRes = await runSandboxCommand(sandbox, `wc -l < "${target}" 2>/dev/null || echo 0`);
+      const countRes = await runSandboxCommand(sandbox, `wc -l < ${shellQuote(target)} 2>/dev/null || echo 0`);
       const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
       const pattern = "^[[:space:]]*((export[[:space:]]+)?(default[[:space:]]+)?(async[[:space:]]+)?(class|def|function|interface|type|enum)[[:space:]]+|(export[[:space:]]+)?(const|let)[[:space:]]+[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*(async[[:space:]]*)?\\(|func[[:space:]]+)";
-      const cmd = `grep -nE '${pattern}' "${target}" 2>/dev/null | head -n 75`;
+      const cmd = `grep -nE ${shellQuote(pattern)} ${shellQuote(target)} 2>/dev/null | head -n 75`;
       const result = await runSandboxCommand(sandbox, cmd);
       const out = (result.stdout || "").trim();
       if (!out) return `File: ${rel} (${totalLines || "?"} lines) — no top-level declarations found; use read_file.`;
-      return `Outline of ${rel} (${totalLines || "?"} lines):\n${out}`.slice(0, maxReadChars);
+      return `Outline of ${rel} (${totalLines || "?"} lines):\n${wrapUntrustedData("repo_file", out.slice(0, maxReadChars))}`;
     },
   });
 
@@ -1314,10 +1322,10 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
     func: async (_input, _runManager, config) => {
       const sandbox = getSandbox(config);
       if (log) await log(`Tool: get_git_diff()`, "info");
-      const result = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git diff --stat && echo "---" && git diff | head -n 120`);
+      const result = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git diff --stat && echo "---" && git diff | head -n 120`);
       const out = (result.stdout || "").trim();
       if (!out || out === "---") return "No uncommitted changes in git diff yet.";
-      return out.slice(0, 2800);
+      return wrapUntrustedData("git_diff", out.slice(0, 2800));
     },
   });
 
@@ -1338,8 +1346,8 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       }
       if (ledger?.searches) ledger.searches.add(queryKey);
       if (log) await log(`Tool: ${queryKey}`, "info");
-      const safePattern = pattern.replace(/'/g, "'\\''").replace(/[*?]/g, "");
-      const cmd = `find "${target}" -maxdepth 6 -type f -iname '*${safePattern}*' -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/build*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.map' | sed 's|^${REPO_DIR}/||' | sort | head -n ${maxFindFiles}`;
+      const cleanPattern = pattern.replace(/[*?]/g, "");
+      const cmd = `find ${shellQuote(target)} -maxdepth 6 -type f -iname ${shellQuote(`*${cleanPattern}*`)} -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/build*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.map' | sed 's|^${REPO_DIR}/||' | sort | head -n ${maxFindFiles}`;
       const result = await runSandboxCommand(sandbox, cmd);
       const out = (result.stdout || "").trim();
       if (!out) return `No files matching "*${pattern}*" under ${relTarget}`;
@@ -1359,7 +1367,7 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       if (log) await log(`Tool: list_directory("${target.replace(`${REPO_DIR}/`, "") || "."}")`, "info");
       const result = await runSandboxCommand(
         sandbox,
-        `find "${target}" -maxdepth 2 -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' | sed 's|^${REPO_DIR}/||' | head -n ${maxListLines}`
+        `find ${shellQuote(target)} -maxdepth 2 -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' | sed 's|^${REPO_DIR}/||' | head -n ${maxListLines}`
       );
       const out = (result.stdout || result.stderr || "(empty)").trim();
       return out.slice(0, maxListChars);
@@ -1383,14 +1391,13 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       }
       if (ledger?.searches) ledger.searches.add(queryKey);
       if (log) await log(`Tool: ${queryKey}`, "info");
-      const safePattern = pattern.replace(/'/g, "'\\''");
       const excludes = `--exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=__pycache__ --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' --exclude='*.min.js' --exclude='*.map' --exclude='*.svg' --exclude='*.snap'`;
       const grepFlags = filesOnly ? `-rl -I` : `-rn -I -m 3`;
-      const cmd = `grep ${grepFlags} ${excludes} -E '${safePattern}' "${target}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n ${maxSearchMatches}`;
+      const cmd = `grep ${grepFlags} ${excludes} -E ${shellQuote(pattern)} ${shellQuote(target)} 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n ${maxSearchMatches}`;
       const result = await runSandboxCommand(sandbox, cmd);
       const out = (result.stdout || "").trim();
       if (!out) return `No matches for "${pattern}"`;
-      return out.slice(0, maxSearchChars);
+      return wrapUntrustedData("search_results", out.slice(0, maxSearchChars));
     },
   });
 
@@ -1418,12 +1425,12 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       }
       if (ledger?.reads) ledger.reads.add(readKey);
       if (log) await log(`Tool: read_file("${rel}", lines ${start}-${end})`, "info");
-      const countRes = await runSandboxCommand(sandbox, `wc -l < "${target}" 2>/dev/null || echo 0`);
+      const countRes = await runSandboxCommand(sandbox, `wc -l < ${shellQuote(target)} 2>/dev/null || echo 0`);
       const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
-      const result = await runSandboxCommand(sandbox, `nl -ba "${target}" | sed -n '${start},${end}p'`);
+      const result = await runSandboxCommand(sandbox, `nl -ba ${shellQuote(target)} | sed -n '${start},${end}p'`);
       const out = (result.stdout || result.stderr || "(empty)").trim();
       const header = `File: ${rel} (lines ${start}-${Math.min(end, totalLines || end)} of ${totalLines || "?"})`;
-      return `${header}\n${out}`.slice(0, maxReadChars);
+      return wrapUntrustedData("repo_file", `${header}\n${out}`.slice(0, maxReadChars));
     },
   });
 
@@ -1521,7 +1528,7 @@ const buildAgentGraph = ({
       const modifiedFiles = boundModifiedFiles || config?.configurable?.modifiedFiles;
       const allModifiedFiles = boundAllModifiedFiles || config?.configurable?.allModifiedFiles;
       const target = resolveRepoPath(path);
-      const readRes = await runSandboxCommand(sandbox, `cat "${target}"`);
+      const readRes = await runSandboxCommand(sandbox, `cat ${shellQuote(target)}`);
       if (readRes.exitCode !== 0) {
         return `Error: Could not read ${target}: ${readRes.stderr || "file not found"}`;
       }
@@ -1571,7 +1578,7 @@ const buildAgentGraph = ({
       const modifiedFiles = boundModifiedFiles || config?.configurable?.modifiedFiles;
       const allModifiedFiles = boundAllModifiedFiles || config?.configurable?.allModifiedFiles;
       const target = resolveRepoPath(path);
-      const existingRes = await runSandboxCommand(sandbox, `test -f "${target}" && cat "${target}"`);
+      const existingRes = await runSandboxCommand(sandbox, `test -f ${shellQuote(target)} && cat ${shellQuote(target)}`);
       if (existingRes.exitCode === 0 && (existingRes.stdout || "") === content) {
         return "Error: File already has identical content (no-op write rejected). Make an actual code change.";
       }
@@ -1672,8 +1679,10 @@ const buildAgentGraph = ({
     const systemPrompt = isCiRepairMode
       ? new SystemMessage(
           `You are a senior DevOps & Software Engineer inside ${REPO_DIR} fixing a FAILING GitHub CI pipeline on Pull Request #${ciFailureContext.prNumber || ""} (CI Fix Round ${ciFailureContext.round}/${ciFailureContext.maxRounds}).
-Failed CI checks: ${(ciFailureContext.failedNames || []).join(", ") || "CI workflow"}
-${ciFailureContext.originalIssueTitle ? `Original PR goal (MUST preserve — do NOT revert the original fix): ${ciFailureContext.originalIssueTitle}` : ""}
+${UNTRUSTED_DATA_SECURITY_RULE}
+
+Failed CI checks: ${wrapUntrustedData("failed_checks", (ciFailureContext.failedNames || []).join(", ") || "CI workflow")}
+${ciFailureContext.originalIssueTitle ? `Original PR goal (MUST preserve — do NOT revert the original fix):\n${wrapUntrustedData("issue_title", ciFailureContext.originalIssueTitle)}` : ""}
 
 High-velocity workflow (max ${maxToolSteps} turns/attempt — batch 2-4 independent tool calls in a single turn!):
 1. DIAGNOSE CI LOGS: Read the exact GitHub CI errors, stack traces, linter/type errors, or test failures in the prompt and inspect the pre-localized candidate files first using file_outline / read_file.
@@ -1683,8 +1692,11 @@ High-velocity workflow (max ${maxToolSteps} turns/attempt — batch 2-4 independ
       : isOssIssueMode
       ? new SystemMessage(
           `You are a Principal Full-Stack Software Engineer inside ${REPO_DIR}.
-Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on ${issueContext.upstreamFullName || "this repository"} COMPLETELY and SAFELY:
-Title: ${issueContext.issueTitle || "User-supplied issue"}
+${UNTRUSTED_DATA_SECURITY_RULE}
+
+Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""} on ${issueContext.upstreamFullName || "this repository"} COMPLETELY and SAFELY.
+Issue title (untrusted data):
+${wrapUntrustedData("issue_title", issueContext.issueTitle || "User-supplied issue")}
 
 High-velocity workflow (max ${maxToolSteps} turns/attempt — batch 2-4 independent tool calls in a single turn!):
 1. LOCALIZE ALL LAYERS: Start with the pre-localized candidate files across EVERY relevant layer. If the issue mentions UI/frontend behavior AND backend/API state, inspect BOTH the frontend (components/stores/services) AND the Web App backend (views/serializers/models) — do NOT edit only an external/public API or a single file when multiple layers are involved! Use file_outline on large files (>200 lines) first.
@@ -1701,6 +1713,8 @@ High-velocity workflow (max ${maxToolSteps} turns/attempt — batch 2-4 independ
         )
       : new SystemMessage(
           `You are an expert DevOps AI fixing failing checks in ${REPO_DIR}.
+${UNTRUSTED_DATA_SECURITY_RULE}
+
 Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in parallel!):
 1. Start from the pre-localized candidate files; use file_outline + targeted read_file to inspect only the failing code.
 2. Use edit_file for surgical fixes (syntax diagnostics run automatically after each edit).
@@ -1951,13 +1965,13 @@ const runAgent = async (sandbox, options = {}) => {
   const ciLogsCap = hasGeminiKey() ? 6500 : 2000;
   const initialHumanMessage = ciFailureContext
     ? new HumanMessage(
-        `GitHub CI FAILED on PR #${ciFailureContext.prNumber || ""} (CI Fix Round ${ciFailureContext.round}/${ciFailureContext.maxRounds}).\nFailed checks: ${(ciFailureContext.failedNames || []).join(", ") || "CI workflow"}\n${ciFailureContext.originalIssueTitle ? `Original PR issue: "${ciFailureContext.originalIssueTitle}"\n` : ""}\nGitHub CI Failure Diagnostics:\n${ciLogsText.slice(-ciLogsCap)}${preLocalizedSection}${repoMapSection}`
+        `GitHub CI FAILED on PR #${ciFailureContext.prNumber || ""} (CI Fix Round ${ciFailureContext.round}/${ciFailureContext.maxRounds}).\nFailed checks:\n${wrapUntrustedData("failed_checks", (ciFailureContext.failedNames || []).join(", ") || "CI workflow")}\n${ciFailureContext.originalIssueTitle ? `Original PR issue:\n${wrapUntrustedData("issue_title", ciFailureContext.originalIssueTitle)}\n` : ""}\nGitHub CI Failure Diagnostics:\n${wrapUntrustedData("ci_logs", ciLogsText.slice(-ciLogsCap))}${preLocalizedSection}${repoMapSection}`
       )
     : issueContext
       ? new HumanMessage(
-          `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, issueBodyCap)}\nBaseline: ${initialLogs.slice(-baselineCap)}${preLocalizedSection}${repoMapSection}`
+          `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}:\n${wrapUntrustedData("issue_title", issueContext.issueTitle || "Issue")}\n${wrapUntrustedData("issue_body", (issueContext.issueBody || "").slice(0, issueBodyCap))}\nBaseline:\n${wrapUntrustedData("baseline_logs", initialLogs.slice(-baselineCap))}${preLocalizedSection}${repoMapSection}`
         )
-      : new HumanMessage(`Tests failed:\n${initialLogs.slice(hasGeminiKey() ? -2500 : -1100)}${preLocalizedSection}${repoMapSection}`);
+      : new HumanMessage(`Tests failed:\n${wrapUntrustedData("test_logs", initialLogs.slice(hasGeminiKey() ? -2500 : -1100))}${preLocalizedSection}${repoMapSection}`);
 
   const initialState = {
     sandbox,
@@ -2044,8 +2058,10 @@ const runIssueFinderAgent = async (sandbox, options = {}) => {
 
     const systemPrompt = new SystemMessage(
       `You are a senior open-source security & reliability auditor inspecting ${upstreamFullName || repoFullName} in ${REPO_DIR}.
+${UNTRUSTED_DATA_SECURITY_RULE}
+
 Discover 1 to 3 REAL, verifiable issues worth raising on GitHub (bugs, crashes, edge cases, security flaws, or broken error handling).
-Focus: ${auditFocus || "General bugs, edge cases, reliability, and security"}
+Focus:\n${wrapUntrustedData("audit_focus", auditFocus || "General bugs, edge cases, reliability, and security")}
 
 Rules:
 - Use list_directory and search_code first, then read_file with startLine/endLine on specific suspicious code. Never guess file paths.
@@ -2095,7 +2111,7 @@ Rules:
     {
       messages: [
         new HumanMessage(
-          `Audit ${upstreamFullName || repoFullName} in ${REPO_DIR} and find concrete, verified issues to report. Focus: ${auditFocus || "All bugs, edge cases, and security"}.\n\nBaseline output:\n${initialLogs.slice(-900)}`
+          `Audit ${upstreamFullName || repoFullName} in ${REPO_DIR} and find concrete, verified issues to report.\n${wrapUntrustedData("audit_focus", auditFocus || "All bugs, edge cases, and security")}\n\nBaseline output:\n${wrapUntrustedData("baseline_logs", initialLogs.slice(-900))}`
         ),
       ],
     },
