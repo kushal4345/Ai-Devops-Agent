@@ -2,6 +2,7 @@ const { HumanMessage, SystemMessage, AIMessage, ToolMessage } = require('@langch
 const { DynamicStructuredTool } = require('@langchain/core/tools');
 const { z } = require('zod');
 const {
+  runAgent,
   parseTestCounts,
   parseDiscoveredIssues,
   compactMessages,
@@ -299,5 +300,112 @@ describe('Gemini native integration & multi-provider pool', () => {
     expect(seen[0].provider).toBe('gemini');
     expect(seen[1].provider).toBe('groq');
     expect(seen[1].msgCount).toBeLessThan(seen[0].msgCount);
+  });
+});
+
+describe('runAgent end-to-end ToolNode execution', () => {
+  test('executes search_code, read_file, and edit_file against sandbox without losing sandbox context', async () => {
+    const files = {
+      '/home/user/repo/src/task.js': 'export function updateProject(task, nextId) {\n  return { ...task, project_id: task.project_id };\n}\n',
+    };
+    const executedCmds = [];
+    const mockSandbox = {
+      commands: {
+        run: async (cmd) => {
+          executedCmds.push(cmd);
+          if (cmd.includes('grep ')) {
+            return { exitCode: 0, stdout: 'src/task.js:2:  return { ...task, project_id: task.project_id };', stderr: '' };
+          }
+          if (cmd.includes('wc -l')) {
+            return { exitCode: 0, stdout: '3', stderr: '' };
+          }
+          if (cmd.includes('nl -ba')) {
+            return {
+              exitCode: 0,
+              stdout: '1\texport function updateProject(task, nextId) {\n2\t  return { ...task, project_id: task.project_id };\n3\t}',
+              stderr: '',
+            };
+          }
+          if (cmd.includes('cat ')) {
+            return { exitCode: 0, stdout: files['/home/user/repo/src/task.js'], stderr: '' };
+          }
+          return { exitCode: 0, stdout: 'src/task.js | 2 +-', stderr: '' };
+        },
+      },
+      files: {
+        write: async (p, content) => {
+          files[p] = content;
+        },
+      },
+    };
+
+    let turn = 0;
+    const mockPool = {
+      specs: [{ id: 'gemini/gemini-3.5-flash', provider: 'gemini', model: 'gemini-3.5-flash', maxInputTokens: 12000 }],
+      primaryBudget: 12000,
+      invoke: async ({ messages }) => {
+        turn++;
+        if (turn === 1) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'tc1', name: 'search_code', args: { pattern: 'updateProject' }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 2) {
+          // Verify search_code actually returned grep output (not a sandbox TypeError!)
+          const lastToolMsg = messages[messages.length - 1];
+          expect(String(lastToolMsg.content)).toContain('src/task.js:2:');
+          return new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'tc2', name: 'read_file', args: { path: 'src/task.js', startLine: 1, endLine: 10 }, type: 'tool_call' }],
+          });
+        }
+        if (turn === 3) {
+          const lastToolMsg = messages[messages.length - 1];
+          expect(String(lastToolMsg.content)).toContain('project_id: task.project_id');
+          return new AIMessage({
+            content: '',
+            tool_calls: [
+              {
+                id: 'tc3',
+                name: 'edit_file',
+                args: {
+                  path: 'src/task.js',
+                  oldText: 'return { ...task, project_id: task.project_id };',
+                  newText: 'return { ...task, project_id: nextId };',
+                  reason: 'Use nextId when moving task to another project',
+                },
+                type: 'tool_call',
+              },
+            ],
+          });
+        }
+        const lastToolMsg = messages[messages.length - 1];
+        expect(String(lastToolMsg.content)).toContain('Successfully patched src/task.js');
+        return new AIMessage('**What the Issue Was:** Project ID reverted.\n**How It Was Solved:** Updated `updateProject` to assign `nextId`.');
+      },
+    };
+
+    const logs = [];
+    const res = await runAgent(mockSandbox, {
+      testCommand: 'git diff --stat',
+      initialLogs: 'Monorepo baseline skipped.',
+      modelPool: mockPool,
+      issueContext: {
+        upstreamFullName: 'makeplane/plane',
+        issueNumber: 2733,
+        issueTitle: 'Unable to transfer task to another project',
+        issueBody: 'Project reverts back after selection.',
+      },
+      onLog: (m) => logs.push(m),
+    });
+
+    expect(res.isFixed).toBe(true);
+    expect(res.modifiedFiles).toEqual([
+      { filePath: 'src/task.js', description: 'Use nextId when moving task to another project' },
+    ]);
+    expect(files['/home/user/repo/src/task.js']).toContain('project_id: nextId');
+    expect(logs.some((l) => l.includes('Tool: search_code("updateProject")'))).toBe(true);
+    expect(logs.some((l) => l.includes('Patched file: src/task.js'))).toBe(true);
   });
 });

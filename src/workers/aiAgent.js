@@ -848,7 +848,7 @@ const resolveRepoPath = (inputPath) => {
  * Create surgical, token-efficient codebase inspection tools (shared by solver & auditor).
  * Uses larger read windows when Gemini (1M context) is primary, and tight caps on Groq-only.
  */
-const createReadTools = (log, { highContext = false } = {}) => {
+const createReadTools = (log, { sandbox: boundSandbox, highContext = false } = {}) => {
   const maxListLines = highContext ? 60 : 35;
   const maxListChars = highContext ? 1600 : 850;
   const maxSearchMatches = highContext ? 25 : 15;
@@ -857,14 +857,16 @@ const createReadTools = (log, { highContext = false } = {}) => {
   const maxReadChars = highContext ? 3500 : 1650;
   const maxCmdChars = highContext ? 2000 : 1000;
 
+  const getSandbox = (config) => boundSandbox || config?.configurable?.sandbox;
+
   const listDirTool = new DynamicStructuredTool({
     name: "list_directory",
     description: "List files in a directory.",
     schema: z.object({
       path: z.string().default(REPO_DIR),
     }),
-    func: async ({ path }, config) => {
-      const sandbox = config.configurable.sandbox;
+    func: async ({ path }, _runManager, config) => {
+      const sandbox = getSandbox(config);
       const target = resolveRepoPath(path);
       if (log) await log(`Tool: list_directory("${target.replace(`${REPO_DIR}/`, "") || "."}")`, "info");
       const result = await runSandboxCommand(
@@ -883,8 +885,8 @@ const createReadTools = (log, { highContext = false } = {}) => {
       pattern: z.string(),
       path: z.string().optional(),
     }),
-    func: async ({ pattern, path }, config) => {
-      const sandbox = config.configurable.sandbox;
+    func: async ({ pattern, path }, _runManager, config) => {
+      const sandbox = getSandbox(config);
       const target = resolveRepoPath(path || REPO_DIR);
       if (log) await log(`Tool: search_code("${pattern}"${path ? `, "${path}"` : ""})`, "info");
       const safePattern = pattern.replace(/'/g, "'\\''");
@@ -904,8 +906,8 @@ const createReadTools = (log, { highContext = false } = {}) => {
       startLine: z.number().int().min(1).default(1),
       endLine: z.number().int().min(1).default(maxReadLines),
     }),
-    func: async ({ path, startLine = 1, endLine = maxReadLines }, config) => {
-      const sandbox = config.configurable.sandbox;
+    func: async ({ path, startLine = 1, endLine = maxReadLines }, _runManager, config) => {
+      const sandbox = getSandbox(config);
       const target = resolveRepoPath(path);
       const start = Math.max(1, startLine);
       const end = Math.min(start + (maxReadLines - 1), Math.max(start, endLine));
@@ -924,8 +926,8 @@ const createReadTools = (log, { highContext = false } = {}) => {
     name: "run_command",
     description: "Run a short shell command in repo root.",
     schema: z.object({ command: z.string() }),
-    func: async ({ command }, config) => {
-      const sandbox = config.configurable.sandbox;
+    func: async ({ command }, _runManager, config) => {
+      const sandbox = getSandbox(config);
       if (log) await log(`Tool: run_command("${command.slice(0, 80)}")`, "info");
       const result = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${command}`);
       const output = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
@@ -966,10 +968,21 @@ const agentState = {
   },
 };
 
-const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog, onAttempt, verifyFn }) => {
+const buildAgentGraph = ({
+  sandbox: boundSandbox,
+  modifiedFiles: boundModifiedFiles,
+  allModifiedFiles: boundAllModifiedFiles,
+  modelPool: customModelPool,
+  testCommand,
+  startWithDeveloper,
+  issueContext,
+  onLog,
+  onAttempt,
+  verifyFn,
+}) => {
   const isOssIssueMode = Boolean(issueContext);
-  const modelPool = createModelPool({ temperature: 0.2 });
-  const highContext = modelPool.specs[0]?.provider === "gemini";
+  const modelPool = customModelPool || createModelPool({ temperature: 0.2 });
+  const highContext = modelPool.specs?.[0]?.provider === "gemini";
   let loggedPoolInfo = false;
 
   const log = async (msg, level = "info") => {
@@ -977,8 +990,8 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog,
     if (onLog) await onLog(msg, level);
   };
 
-  // 1. Define Surgical Tools
-  const readTools = createReadTools(log, { highContext });
+  // 1. Define Surgical Tools (closed over sandbox directly so LangChain tool arity can never lose it)
+  const readTools = createReadTools(log, { sandbox: boundSandbox, highContext });
 
   const editFileTool = new DynamicStructuredTool({
     name: "edit_file",
@@ -989,8 +1002,10 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog,
       newText: z.string(),
       reason: z.string().optional(),
     }),
-    func: async ({ path, oldText, newText, reason }, config) => {
-      const sandbox = config.configurable.sandbox;
+    func: async ({ path, oldText, newText, reason }, _runManager, config) => {
+      const sandbox = boundSandbox || config?.configurable?.sandbox;
+      const modifiedFiles = boundModifiedFiles || config?.configurable?.modifiedFiles;
+      const allModifiedFiles = boundAllModifiedFiles || config?.configurable?.allModifiedFiles;
       const target = resolveRepoPath(path);
       const readRes = await runSandboxCommand(sandbox, `cat "${target}"`);
       if (readRes.exitCode !== 0) {
@@ -1007,11 +1022,11 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog,
       const updated = existing.replace(oldText, () => newText);
       await sandbox.files.write(target, updated);
       const relPath = target.replace(`${REPO_DIR}/`, "");
-      if (config.configurable.modifiedFiles) {
-        config.configurable.modifiedFiles.set(relPath, reason || "AI code fix");
+      if (modifiedFiles) {
+        modifiedFiles.set(relPath, reason || "AI code fix");
       }
-      if (config.configurable.allModifiedFiles) {
-        config.configurable.allModifiedFiles.set(relPath, reason || "AI code fix");
+      if (allModifiedFiles) {
+        allModifiedFiles.set(relPath, reason || "AI code fix");
       }
       await log(`Patched file: ${relPath}${reason ? ` (${reason})` : ""}`, "info");
       return `Successfully patched ${relPath}`;
@@ -1026,16 +1041,18 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog,
       content: z.string(),
       reason: z.string().optional(),
     }),
-    func: async ({ path, content, reason }, config) => {
-      const sandbox = config.configurable.sandbox;
+    func: async ({ path, content, reason }, _runManager, config) => {
+      const sandbox = boundSandbox || config?.configurable?.sandbox;
+      const modifiedFiles = boundModifiedFiles || config?.configurable?.modifiedFiles;
+      const allModifiedFiles = boundAllModifiedFiles || config?.configurable?.allModifiedFiles;
       const target = resolveRepoPath(path);
       await sandbox.files.write(target, content);
       const relPath = target.replace(`${REPO_DIR}/`, "");
-      if (config.configurable.modifiedFiles) {
-        config.configurable.modifiedFiles.set(relPath, reason || "AI code fix");
+      if (modifiedFiles) {
+        modifiedFiles.set(relPath, reason || "AI code fix");
       }
-      if (config.configurable.allModifiedFiles) {
-        config.configurable.allModifiedFiles.set(relPath, reason || "AI code fix");
+      if (allModifiedFiles) {
+        allModifiedFiles.set(relPath, reason || "AI code fix");
       }
       await log(`Wrote file: ${relPath}${reason ? ` (${reason})` : ""}`, "info");
       return `Successfully wrote to ${relPath}`;
@@ -1222,7 +1239,7 @@ Workflow rules (max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
  * Supports both CI test-fix mode and Open-Source issue solving mode.
  */
 const runAgent = async (sandbox, options = {}) => {
-  const { testCommand = "npm test", initialLogs = "", issueContext = null, onLog, onAttempt, verifyFn } = options;
+  const { testCommand = "npm test", initialLogs = "", issueContext = null, onLog, onAttempt, verifyFn, modelPool } = options;
   const startWithDeveloper = Boolean(initialLogs || issueContext);
   const modifiedFiles = new Map();
   const allModifiedFiles = new Map();
@@ -1235,6 +1252,10 @@ const runAgent = async (sandbox, options = {}) => {
   };
 
   const app = buildAgentGraph({
+    sandbox,
+    modifiedFiles,
+    allModifiedFiles,
+    modelPool,
     testCommand,
     startWithDeveloper,
     issueContext,
@@ -1312,7 +1333,7 @@ const runIssueFinderAgent = async (sandbox, options = {}) => {
     "info"
   );
 
-  const tools = createReadTools(log, { highContext });
+  const tools = createReadTools(log, { sandbox, highContext });
   const toolNode = new ToolNode(tools);
 
   const finderState = {
