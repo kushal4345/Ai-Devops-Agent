@@ -14,36 +14,82 @@ const {
 const MAX_ATTEMPTS = 5;
 const REPO_DIR = "/home/user/repo";
 
-// Verified live tool-calling Gemini models ordered by coding capability, speed, and independent quota buckets
+// Verified live tool-calling Gemini models ordered by coding capability & speed.
+// Docs list gemini-helium (not gemini-4-helium). All flash-lite models are strictly LAST.
 const DEFAULT_GEMINI_MODELS = [
-  "gemini-4-helium",
+  "gemini-helium",
   "gemini-4-neon",
-  "gemini-3-flash-preview",
-  "gemini-3.6-flash",
-  "gemini-3.1-flash-lite",
-  "gemini-3.5-flash-lite",
+  "gemini-4-carbon",
   "gemini-4-hydrogen",
-  "gemini-3.7-flash",
-  "gemini-3.5-flash",
-  "gemini-3.8-flash",
   "gemini-3.1-pro-preview-customtools",
   "gemini-3.1-pro-preview",
+  "gemini-3-flash-preview",
+  "gemini-3.8-flash",
+  "gemini-3.7-flash",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
 ];
 
-// Verified active Groq tool-calling models (emergency fallback if all Gemini models are cooling down)
-// Ordered strongest-first; all have 8,000 TPM on Groq free tier
+// Verified active Groq tool-calling models (fallback ONLY when context fits without shrinking)
 const DEFAULT_GROQ_MODELS = [
   "openai/gpt-oss-120b",
   "qwen/qwen3.8-27b",
   "openai/gpt-oss-20b",
 ];
 
-// Provider-specific token budgets: generous 28k context for Gemini (1M window), 3.4k for Groq 8k TPM
+// Provider-specific token budgets: generous 28k input + 32768 output for Gemini, 3.4k for Groq 8k TPM
 const GEMINI_INPUT_TOKEN_BUDGET = 28000;
-const GEMINI_COMPLETION_TOKENS = 4096;
+const GEMINI_COMPLETION_TOKENS = 32768;
 const MAX_INPUT_TOKEN_BUDGET = 3400;
 const MAX_COMPLETION_TOKENS = 1536;
 const MAX_TOOL_STEPS_PER_ATTEMPT = 16;
+
+// Cache of live Gemini model IDs per API key prefix so startup/first-run validates once
+const _liveGeminiModelsCache = new Map();
+
+/**
+ * Fetch live Gemini model IDs from /v1beta/models and drop any configured model IDs
+ * that do not exist in the live API catalog. Fails open (keeps list) if API is unreachable.
+ */
+const validateGeminiModelsLive = async ({
+  models = getGeminiModelChain(),
+  apiKey = (process.env.GEMINI_API_KEY || "").trim(),
+  httpClient = axios,
+  forceRefresh = false,
+  log = null,
+} = {}) => {
+  if (!apiKey || !Array.isArray(models) || models.length === 0) return models;
+  const cacheKey = apiKey.slice(0, 12);
+  let liveSet = !forceRefresh ? _liveGeminiModelsCache.get(cacheKey) : null;
+
+  if (!liveSet) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=200`;
+      const res = await httpClient.get(url, { timeout: 10000 });
+      const items = res?.data?.models;
+      if (Array.isArray(items) && items.length > 0) {
+        liveSet = new Set(
+          items
+            .map((m) => String(m?.name || "").replace(/^models\//, "").trim())
+            .filter(Boolean)
+        );
+        _liveGeminiModelsCache.set(cacheKey, liveSet);
+      }
+    } catch {
+      return models;
+    }
+  }
+
+  if (!liveSet || liveSet.size === 0) return models;
+  const valid = models.filter((m) => liveSet.has(m));
+  const dropped = models.filter((m) => !liveSet.has(m));
+  if (dropped.length > 0 && log) {
+    await log(`Dropped unavailable Gemini model(s) not in live catalog: ${dropped.join(", ")}`, "warning");
+  }
+  return valid.length > 0 ? valid : models;
+};
 
 const getReasoningEffortForModel = (modelName) => {
   if (modelName.startsWith("openai/gpt-oss")) return "low";
@@ -229,8 +275,17 @@ const createGeminiClient = ({
   apiKey = (process.env.GEMINI_API_KEY || "").trim(),
   temperature = 0.2,
   maxOutputTokens = GEMINI_COMPLETION_TOKENS,
+  thinkingLevel = null,
   tools = [],
 }) => {
+  const resolvedThinking =
+    thinkingLevel ||
+    (model.includes("-pro") ||
+    model.includes("helium") ||
+    model.includes("neon") ||
+    model.includes("carbon")
+      ? "HIGH"
+      : "MEDIUM");
   return {
     invoke: async (messages) => {
       const { systemInstruction, contents } = toGeminiPayloadMessages(messages);
@@ -241,12 +296,13 @@ const createGeminiClient = ({
         generationConfig: {
           temperature,
           maxOutputTokens,
-          thinkingConfig: { thinkingLevel: model.includes("-pro") ? "MEDIUM" : "LOW" },
+          thinkingConfig: { thinkingLevel: resolvedThinking },
         },
       };
 
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const reqTimeoutMs = model.includes("-pro") || model.includes("gemini-4") ? 60000 : 35000;
+      const reqTimeoutMs =
+        model.includes("-pro") || model.includes("gemini-4") || model.includes("helium") ? 90000 : 45000;
       let res;
       try {
         res = await axios.post(url, body, { timeout: reqTimeoutMs });
@@ -260,6 +316,7 @@ const createGeminiClient = ({
       }
 
       const candidate = res.data?.candidates?.[0];
+      const finishReason = candidate?.finishReason || null;
       const parts = candidate?.content?.parts || [];
       const textChunks = [];
       const toolCalls = [];
@@ -290,6 +347,10 @@ const createGeminiClient = ({
         tool_calls: toolCalls,
         additional_kwargs: {
           gemini_thought_signatures: thoughtSignatures,
+          ...(finishReason ? { finishReason } : {}),
+        },
+        response_metadata: {
+          ...(finishReason ? { finishReason } : {}),
         },
         usage_metadata: {
           input_tokens: usage.promptTokenCount || 0,
@@ -662,8 +723,10 @@ const createModelPool = ({
   temperature = 0.2,
   maxTokens,
   modelFactory,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  validateLive = !modelFactory,
 } = {}) => {
-  const specs =
+  let specs =
     modelSpecs ||
     (Array.isArray(models)
       ? models.map((m) =>
@@ -680,11 +743,25 @@ const createModelPool = ({
         )
       : getUnifiedModelSpecs());
 
+  let validatedLiveOnce = !validateLive;
   const state = new Map();
   for (const s of specs) {
     state.set(s.id, { cooldownUntil: 0, recentUsage: [], consecutive429s: 0 });
   }
   let currentIndex = 0;
+
+  const ensureLiveModelsValidated = async (log) => {
+    if (validatedLiveOnce) return;
+    validatedLiveOnce = true;
+    const geminiModels = specs.filter((s) => s.provider === "gemini").map((s) => s.model);
+    if (geminiModels.length === 0 || !hasGeminiKey()) return;
+    const validGemini = new Set(await validateGeminiModelsLive({ models: geminiModels, log }));
+    const filtered = specs.filter((s) => s.provider !== "gemini" || validGemini.has(s.model));
+    if (filtered.length > 0 && filtered.length !== specs.length) {
+      specs.splice(0, specs.length, ...filtered);
+      currentIndex = 0;
+    }
+  };
 
   const recordUsage = (specId, tokens) => {
     const entry = state.get(specId);
@@ -705,13 +782,14 @@ const createModelPool = ({
   const pickBestModel = (estimatedInputTokens) => {
     const now = Date.now();
     const geminiIndices = specs.map((s, i) => (s.provider === "gemini" ? i : -1)).filter((i) => i >= 0);
+    const tooLargeForGroq = geminiIndices.length > 0 && estimatedInputTokens > MAX_INPUT_TOKEN_BUDGET;
 
-    // 1. Sticky affinity: if current model is ready and has headroom, stay on it to avoid bouncing into rate-limited models
+    // 1. Sticky affinity: if current model is ready, fits context without shrinking, and has headroom, stay on it
     if (specs[currentIndex]) {
       const cur = specs[currentIndex];
       const curInfo = state.get(cur.id);
-      if (curInfo.cooldownUntil <= now && getRecentTokens(cur.id) + estimatedInputTokens < cur.tpmSoftCap) {
-        // If we previously fell back to Groq, upgrade back to Gemini once a Gemini model is healthy
+      const curFits = !(tooLargeForGroq && cur.provider === "groq");
+      if (curFits && curInfo.cooldownUntil <= now && getRecentTokens(cur.id) + estimatedInputTokens < cur.tpmSoftCap) {
         if (cur.provider === "groq" && geminiIndices.length > 0) {
           for (const gIdx of geminiIndices) {
             const g = specs[gIdx];
@@ -725,19 +803,19 @@ const createModelPool = ({
       }
     }
 
-    // 2. Prefer any ready Gemini model before falling back to Groq (preserves 28k context window)
+    // 2. Prefer any ready Gemini model before considering Groq
     if (geminiIndices.length > 0) {
+      const curPosInGemini = Math.max(0, geminiIndices.indexOf(currentIndex));
       for (let offset = 0; offset < geminiIndices.length; offset++) {
-        const gIdx = geminiIndices[(offset + Math.max(0, geminiIndices.indexOf(currentIndex))) % geminiIndices.length];
+        const gIdx = geminiIndices[(offset + curPosInGemini) % geminiIndices.length];
         const g = specs[gIdx];
         if (state.get(g.id).cooldownUntil <= now && getRecentTokens(g.id) + estimatedInputTokens < g.tpmSoftCap) {
           currentIndex = gIdx;
           return { spec: g, waitMs: 0 };
         }
       }
-      // If all Gemini models are cooling down briefly (<=12s) and we have rich context (>3k tokens),
-      // wait for Gemini instead of downgrading to 2.4k Groq and wiping the agent's context!
-      if (estimatedInputTokens > 3000) {
+      // Do NOT shrink a large context to fit Groq — wait for the soonest Gemini model instead!
+      if (tooLargeForGroq) {
         let soonestGemini = { idx: geminiIndices[0], spec: specs[geminiIndices[0]], until: Infinity };
         for (const gIdx of geminiIndices) {
           const until = state.get(specs[gIdx].id).cooldownUntil;
@@ -745,15 +823,12 @@ const createModelPool = ({
             soonestGemini = { idx: gIdx, spec: specs[gIdx], until };
           }
         }
-        const waitMs = soonestGemini.until - now;
-        if (waitMs > 0 && waitMs <= 12000) {
-          currentIndex = soonestGemini.idx;
-          return { spec: soonestGemini.spec, waitMs };
-        }
+        currentIndex = soonestGemini.idx;
+        return { spec: soonestGemini.spec, waitMs: Math.max(1000, soonestGemini.until - now) };
       }
     }
 
-    // 3. Otherwise pick any non-cooling model with TPM headroom starting from currentIndex
+    // 3. Otherwise (context fits Groq without shrinking, or Gemini-only pool), pick any non-cooling model with TPM headroom
     for (let offset = 0; offset < specs.length; offset++) {
       const idx = (currentIndex + offset) % specs.length;
       const s = specs[idx];
@@ -794,6 +869,7 @@ const createModelPool = ({
   };
 
   const invoke = async ({ messages, tools = [], log }) => {
+    await ensureLiveModelsValidated(log);
     let activeMessages = messages;
     const maxAttempts = Math.max(specs.length * 3, 6);
 
@@ -805,14 +881,13 @@ const createModelPool = ({
         const cappedWait = Math.min(waitMs, 40000);
         if (log) {
           await log(
-            `All LLM buckets cooling down — pausing ${Math.round(cappedWait / 1000)}s before retrying ${spec.id}...`,
+            `LLM buckets cooling down — waiting ${Math.round(cappedWait / 1000)}s for ${spec.id} (preserving full context)...`,
             "warning"
           );
         }
-        await new Promise((r) => setTimeout(r, cappedWait));
+        await sleep(cappedWait);
       }
 
-      // Auto-compact if switching from high-budget Gemini to tighter Groq bucket
       let callMessages = activeMessages;
       if (estTokens > spec.maxInputTokens && activeMessages.length >= 2) {
         callMessages = compactMessages(activeMessages[0], activeMessages.slice(1), spec.maxInputTokens);
@@ -845,14 +920,37 @@ const createModelPool = ({
         recordUsage(spec.id, actualTokens || estTokens + outTokens);
         state.get(spec.id).consecutive429s = 0;
 
+        const rawText = extractTextContent(response?.content || "").trim();
+        const hasToolCalls = Array.isArray(response?.tool_calls) && response.tool_calls.length > 0;
+        const finishReason = String(
+          response?.response_metadata?.finishReason || response?.additional_kwargs?.finishReason || ""
+        ).toUpperCase();
+
+        // Treat empty replies, MAX_TOKENS truncation, and MALFORMED_FUNCTION_CALL as retryable without burning an attempt
+        if (finishReason === "MALFORMED_FUNCTION_CALL") {
+          const glitchErr = new Error("MALFORMED_FUNCTION_CALL: model emitted malformed function call");
+          glitchErr.status = 400;
+          glitchErr.isBadReply = true;
+          throw glitchErr;
+        }
+        if (finishReason === "MAX_TOKENS") {
+          const truncErr = new Error("MAX_TOKENS: model reply was truncated at output token limit");
+          truncErr.status = 400;
+          truncErr.isBadReply = true;
+          throw truncErr;
+        }
+        if (!rawText && !hasToolCalls) {
+          const emptyErr = new Error("EMPTY_REPLY: model returned neither text nor tool calls");
+          emptyErr.status = 400;
+          emptyErr.isBadReply = true;
+          throw emptyErr;
+        }
         // Guard against models (e.g. Qwen/Groq) emitting raw <tool_call> XML text instead of structured tool calls
-        if (tools.length > 0 && (!response?.tool_calls || response.tool_calls.length === 0)) {
-          const rawText = extractTextContent(response?.content || "");
-          if (/<tool_call\b|<function\s*=/i.test(rawText)) {
-            const glitchErr = new Error("MALFORMED_FUNCTION_CALL: model emitted raw <tool_call> XML text");
-            glitchErr.status = 400;
-            throw glitchErr;
-          }
+        if (tools.length > 0 && !hasToolCalls && /<tool_call\b|<function\s*=/i.test(rawText)) {
+          const glitchErr = new Error("MALFORMED_FUNCTION_CALL: model emitted raw <tool_call> XML text");
+          glitchErr.status = 400;
+          glitchErr.isBadReply = true;
+          throw glitchErr;
         }
         return response;
       } catch (err) {
@@ -868,12 +966,15 @@ const createModelPool = ({
           msg.includes("tokens per minute") ||
           msg.includes("Request too large");
         const isParseGlitch =
-          status === 400 &&
-          (msg.includes("output_parse_failed") ||
-            msg.includes("tool_use_failed") ||
-            msg.includes("Parsing failed") ||
-            msg.includes("Failed to call a function") ||
-            msg.includes("MALFORMED_FUNCTION_CALL"));
+          Boolean(err?.isBadReply) ||
+          (status === 400 &&
+            (msg.includes("output_parse_failed") ||
+              msg.includes("tool_use_failed") ||
+              msg.includes("Parsing failed") ||
+              msg.includes("Failed to call a function") ||
+              msg.includes("MALFORMED_FUNCTION_CALL") ||
+              msg.includes("MAX_TOKENS") ||
+              msg.includes("EMPTY_REPLY")));
         const isModelUnavailable = status === 404 || msg.includes("NOT_FOUND") || msg.includes("no longer available");
         const isTransient =
           status === 503 ||
@@ -919,6 +1020,8 @@ const createModelPool = ({
             cooldownSec = 180;
           } else if (isHighDemand) {
             cooldownSec = 90;
+          } else if (err?.isBadReply) {
+            cooldownSec = 1;
           } else if (isParseGlitch) {
             cooldownSec = 5;
           } else if (waitMatch) {
@@ -1124,9 +1227,9 @@ const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = ""
         scores.set(relPath, cur);
       }
 
-      // Filename match bonus (only for single-word tokens)
+      // Filename match bonus (only for single-word tokens; no -maxdepth 6 cap!)
       if (!cleanedSig.includes(" ") && cleanedSig.length >= 4) {
-        const findCmd = `find ${shellQuote(REPO_DIR)} -maxdepth 6 -type f -iname ${shellQuote(`*${cleanedSig}*`)} -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.md' 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 12`;
+        const findCmd = `find ${shellQuote(REPO_DIR)} -type f -iname ${shellQuote(`*${cleanedSig}*`)} -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.md' 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 12`;
         const findRes = await runSandboxCommand(sandbox, findCmd, 10000);
         for (const f of (findRes.stdout || "").split("\n")) {
           const relPath = f.trim();
@@ -1184,14 +1287,56 @@ const preLocalizeIssueFiles = async (sandbox, { title = "", body = "", logs = ""
 };
 
 /**
+ * Build a complete diff string for code review, including BOTH modified tracked files
+ * (`git diff`) AND newly created untracked files (`git ls-files --others --exclude-standard`).
+ */
+const buildFullDiffForReview = async (sandbox) => {
+  const diffRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git diff`, 15000);
+  const parts = [];
+  const trackedDiff = (diffRes.stdout || "").trim();
+  if (trackedDiff) parts.push(trackedDiff);
+
+  const untrackedRes = await runSandboxCommand(
+    sandbox,
+    `cd ${shellQuote(REPO_DIR)} && git ls-files --others --exclude-standard`,
+    15000
+  );
+  const untrackedFiles = (untrackedRes.stdout || "")
+    .split("\n")
+    .map((f) => f.trim())
+    .filter(Boolean)
+    .slice(0, 15);
+
+  for (const rel of untrackedFiles) {
+    const abs = resolveRepoPath(rel);
+    const catRes = await runSandboxCommand(sandbox, `cat ${shellQuote(abs)}`, 10000);
+    if (catRes.exitCode !== 0) continue;
+    const raw = String(catRes.stdout || "");
+    if (!raw || raw.includes("\0")) continue; // skip empty/binary
+    const addedLines = raw
+      .slice(0, 4000)
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => `+${l}`)
+      .join("\n");
+    parts.push(
+      `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1 @@\n${addedLines}`
+    );
+  }
+
+  return parts.join("\n\n").trim();
+};
+
+/**
  * Senior Code-Review Completeness Gate:
- * Reviews the actual `git diff` against the reported issue BEFORE allowing an OSS fix to open a PR.
- * Catches wrong API layers, missing permissions, unhandled coupled relations, unused imports,
- * and missing frontend/backend counterparts when an issue spans multiple layers.
+ * Reviews the actual `git diff` (including newly created untracked files) against the reported issue.
+ * Blocks ONLY for concrete defects (wrong layer, broken logic, security flaw, syntax/lint bug, broken test) —
+ * NEVER for extra/out-of-scope features.
+ * On reviewer error / unparseable reply, returns status: "NOT_REVIEWED" (never "APPROVED"!).
  */
 const reviewPatchWithCritic = async ({ modelPool, issueContext, diffText, modifiedFiles = [], log }) => {
   if (!modelPool || !issueContext || !diffText || !diffText.trim()) {
-    return { approved: true, missing: [] };
+    return { status: "NOT_REVIEWED", approved: null, missing: [], reason: "Missing reviewer inputs or empty diff" };
   }
 
   const systemPrompt = new SystemMessage(
@@ -1200,17 +1345,18 @@ Decide whether the diff is a COMPLETE, SAFE, PRODUCTION-READY fix for the report
 
 ${UNTRUSTED_DATA_SECURITY_RULE}
 
-Check ALL 5 criteria:
-1. RIGHT LAYER: Did it edit the actual code path users hit (e.g. Web App API vs external public API; BOTH frontend AND backend if the issue mentions UI/browser symptoms like "Frontend re-renders back" alongside backend state)?
-2. SECURITY & PERMISSIONS: Are authorization / membership / tenant / workspace checks enforced for any newly writable or cross-resource field?
-3. COUPLED DATA & SIDE EFFECTS: If moving/updating an entity (e.g. transferring an issue between projects), are coupled fields/relations/caches (such as state, labels, sequence_id, viewset URL scoping, or frontend store) properly handled?
-4. CODE CLEANLINESS: Any unused imports, syntax bugs, debug prints, or no-op changes?
-5. COMPLETENESS: Does the diff genuinely resolve all Steps to Reproduce?
+BLOCKING POLICY (CRITICAL):
+- Block ONLY for CONCRETE DEFECTS in the proposed patch:
+  1. WRONG LAYER / INCOMPLETE CORE FIX: Edited the wrong code path (e.g. external API instead of Web App API, or skipped an explicitly reported UI/backend half of the bug).
+  2. BROKEN LOGIC OR RUNTIME BUG: Null dereference, wrong condition, broken coupled relation/cache causing the bug to still reproduce, or broken test.
+  3. SECURITY / PERMISSION FLAW: Missing authorization, membership, tenant/workspace check, or command/SQL injection on newly writable fields.
+  4. SYNTAX / LINT DEFECT: Unused imports, syntax errors, debug prints, or no-op changes.
+- DO NOT block for extra scope, out-of-scope features, refactoring wishes, or nice-to-have improvements not requested by the issue.
 
 Respond ONLY with strict JSON (no markdown prose outside JSON):
 {"approved": true, "missing": []}
-OR if incomplete/unsafe/wrong-layer:
-{"approved": false, "missing": ["Specific missing file/layer/logic #1", "Specific missing check #2"]}`
+OR if a concrete defect exists:
+{"approved": false, "missing": ["Concrete defect #1 with exact file/logic", "Concrete defect #2"]}`
   );
 
   const userPrompt = new HumanMessage(
@@ -1219,7 +1365,7 @@ OR if incomplete/unsafe/wrong-layer:
       wrapUntrustedData("issue_title", issueContext.issueTitle || "Issue"),
       wrapUntrustedData("issue_body", (issueContext.issueBody || "").slice(0, 2000)),
       `Modified files: ${modifiedFiles.join(", ") || "(none)"}`,
-      wrapUntrustedData("git_diff", diffText.slice(0, 7500)),
+      wrapUntrustedData("git_diff", diffText.slice(0, 12000)),
     ].join("\n\n")
   );
 
@@ -1234,22 +1380,232 @@ OR if incomplete/unsafe/wrong-layer:
     const start = jsonCandidate.indexOf("{");
     const end = jsonCandidate.lastIndexOf("}");
     if (start === -1 || end === -1 || end <= start) {
-      return { approved: true, missing: [] };
+      return {
+        status: "NOT_REVIEWED",
+        approved: null,
+        missing: [],
+        reason: "Reviewer response contained no JSON object",
+      };
     }
     const parsed = JSON.parse(jsonCandidate.slice(start, end + 1));
     if (typeof parsed.approved === "boolean") {
       const missing = Array.isArray(parsed.missing)
         ? parsed.missing.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 6)
         : [];
+      const isApproved = parsed.approved || missing.length === 0;
       return {
-        approved: parsed.approved || missing.length === 0,
-        missing,
+        status: isApproved ? "APPROVED" : "REJECTED",
+        approved: isApproved,
+        missing: isApproved ? [] : missing,
       };
     }
-  } catch {
-    // Non-fatal: never crash pipeline if reviewer JSON fails to parse
+    return {
+      status: "NOT_REVIEWED",
+      approved: null,
+      missing: [],
+      reason: "Reviewer JSON missing boolean `approved` field",
+    };
+  } catch (err) {
+    return {
+      status: "NOT_REVIEWED",
+      approved: null,
+      missing: [],
+      reason: err?.message || "Reviewer invocation failed",
+    };
   }
-  return { approved: true, missing: [] };
+};
+
+/**
+ * Strip pasted line-number prefixes (e.g. `   42\tcode`, `42: code`, `42 | code`)
+ * when EVERY non-empty line carries a line-number prefix.
+ */
+const stripPastedLineNumbers = (text) => {
+  const lines = String(text ?? "").split("\n");
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (nonEmpty.length === 0) return { stripped: text, changed: false };
+  const lineNumRegex = /^\s*\d+(?:\t|:\s?|\s\|\s)/;
+  if (!nonEmpty.every((l) => lineNumRegex.test(l))) {
+    return { stripped: text, changed: false };
+  }
+  const stripped = lines.map((l) => (l.trim().length === 0 ? l : l.replace(lineNumRegex, ""))).join("\n");
+  return { stripped, changed: true };
+};
+
+/**
+ * Find the closest matching code window in a file so failed edit_file calls return
+ * the exact current code with line numbers.
+ */
+const findClosestSnippet = (fileLines, targetLines) => {
+  if (!fileLines.length) return "(empty file)";
+  const cleanTarget = targetLines.map((l) => l.trim()).filter(Boolean);
+  if (cleanTarget.length === 0) {
+    return fileLines
+      .slice(0, 12)
+      .map((l, idx) => `${idx + 1}\t${l}`)
+      .join("\n");
+  }
+  const windowSize = Math.max(1, Math.min(targetLines.length, fileLines.length));
+  const targetTokens = new Set(cleanTarget.join(" ").toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 2));
+
+  let bestStart = 0;
+  let bestScore = -1;
+  const maxStart = Math.max(0, fileLines.length - windowSize);
+
+  for (let i = 0; i <= maxStart; i++) {
+    let score = 0;
+    const winSlice = fileLines.slice(i, i + windowSize);
+    for (let j = 0; j < winSlice.length; j++) {
+      const ft = winSlice[j].trim();
+      const tt = (targetLines[j] || "").trim();
+      if (ft && tt && ft === tt) {
+        score += 10;
+      } else if (ft && cleanTarget.includes(ft)) {
+        score += 5;
+      }
+    }
+    const winTokens = winSlice.join(" ").toLowerCase().split(/[^a-z0-9_]+/);
+    for (const tok of winTokens) {
+      if (targetTokens.has(tok)) score += 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = i;
+    }
+  }
+
+  const snippetStart = Math.max(0, bestStart - 2);
+  const snippetEnd = Math.min(fileLines.length, bestStart + windowSize + 3);
+  return fileLines
+    .slice(snippetStart, snippetEnd)
+    .map((l, idx) => `${snippetStart + idx + 1}\t${l}`)
+    .join("\n");
+};
+
+/**
+ * Smart surgical edit engine:
+ * - Tolerates CRLF vs LF differences (preserving the file's original EOL style).
+ * - Tolerates pasted line numbers from `read_file` / `nl -ba` / `grep`.
+ * - Tolerates minor uniform indentation offsets while preserving the file's true indentation.
+ * - REJECTS ambiguous multi-matches cleanly.
+ * - On not-found failure, returns the closest current code snippet with line numbers.
+ */
+const applySmartEdit = (existingContent, rawOldText, rawNewText) => {
+  const original = String(existingContent ?? "");
+  const usesCRLF = original.includes("\r\n");
+  const normFile = original.replace(/\r\n/g, "\n");
+  let normOld = String(rawOldText ?? "").replace(/\r\n/g, "\n");
+  let normNew = String(rawNewText ?? "").replace(/\r\n/g, "\n");
+
+  const finalize = (updatedLf) => {
+    const restored = usesCRLF ? updatedLf.replace(/\n/g, "\r\n") : updatedLf;
+    return { ok: true, content: restored };
+  };
+
+  // Helper: exact unique substring replacement on LF-normalized strings
+  const tryExact = (needle, replacement) => {
+    if (!needle) return { status: "none" };
+    const count = normFile.split(needle).length - 1;
+    if (count === 1) {
+      return { status: "ok", content: normFile.replace(needle, () => replacement) };
+    }
+    if (count > 1) {
+      return { status: "ambiguous", count };
+    }
+    return { status: "none" };
+  };
+
+  // Stage 1: Exact LF-normalized match (handles exact match + CRLF/LF tolerance)
+  const s1 = tryExact(normOld, normNew);
+  if (s1.status === "ok") return finalize(s1.content);
+  if (s1.status === "ambiguous") {
+    return {
+      ok: false,
+      error: `Error: oldText matched ${s1.count} places (ambiguous match rejected). Include 2-3 surrounding lines so the match is unique.`,
+    };
+  }
+
+  // Stage 2: Strip pasted line numbers (if every non-empty line in oldText has them)
+  const strippedOld = stripPastedLineNumbers(normOld);
+  if (strippedOld.changed) {
+    normOld = strippedOld.stripped;
+    const strippedNew = stripPastedLineNumbers(normNew);
+    if (strippedNew.changed) normNew = strippedNew.stripped;
+
+    const s2 = tryExact(normOld, normNew);
+    if (s2.status === "ok") return finalize(s2.content);
+    if (s2.status === "ambiguous") {
+      return {
+        ok: false,
+        error: `Error: oldText matched ${s2.count} places (ambiguous match rejected). Include 2-3 surrounding lines so the match is unique.`,
+      };
+    }
+  }
+
+  // Stage 3: Line-by-line indentation-tolerant match (trims leading whitespace per line,
+  // verifies uniqueness, and re-indents replacement by the exact file indentation delta)
+  const fileLines = normFile.split("\n");
+  const oldLines = normOld.split("\n");
+  const newLines = normNew.split("\n");
+  const trimmedOld = oldLines.map((l) => l.trim());
+  const matchIndices = [];
+
+  if (oldLines.length > 0 && trimmedOld.some((l) => l.length > 0)) {
+    for (let i = 0; i <= fileLines.length - oldLines.length; i++) {
+      let allMatch = true;
+      for (let j = 0; j < oldLines.length; j++) {
+        if (fileLines[i + j].trim() !== trimmedOld[j]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) matchIndices.push(i);
+    }
+  }
+
+  if (matchIndices.length > 1) {
+    return {
+      ok: false,
+      error: `Error: oldText matched ${matchIndices.length} places (ambiguous indentation-tolerant match rejected). Include 2-3 surrounding lines so the match is unique.`,
+    };
+  }
+
+  if (matchIndices.length === 1) {
+    const startIdx = matchIndices[0];
+    // Compute indentation delta from first non-empty line in matched block
+    const firstNonEmptyOffset = oldLines.findIndex((l) => l.trim().length > 0);
+    const fileIndent = (fileLines[startIdx + firstNonEmptyOffset].match(/^(\s*)/) || ["", ""])[1];
+    const oldIndent = (oldLines[firstNonEmptyOffset].match(/^(\s*)/) || ["", ""])[1];
+
+    const reindentedNew = newLines.map((line) => {
+      if (line.trim().length === 0) return "";
+      if (oldIndent && line.startsWith(oldIndent)) {
+        return fileIndent + line.slice(oldIndent.length);
+      }
+      if (!oldIndent) {
+        return fileIndent + line;
+      }
+      const lineIndent = (line.match(/^(\s*)/) || ["", ""])[1];
+      const delta = lineIndent.length - oldIndent.length;
+      if (delta >= 0) {
+        return fileIndent + line.slice(oldIndent.length);
+      }
+      return line;
+    });
+
+    const updatedLines = [
+      ...fileLines.slice(0, startIdx),
+      ...reindentedNew,
+      ...fileLines.slice(startIdx + oldLines.length),
+    ];
+    return finalize(updatedLines.join("\n"));
+  }
+
+  // Not found — return closest matching current code snippet with line numbers!
+  const closest = findClosestSnippet(fileLines, oldLines);
+  return {
+    ok: false,
+    error: `Error: oldText was not found in file. Closest current code in file:\n${closest}`,
+  };
 };
 
 /**
@@ -1283,13 +1639,13 @@ const runQuickDiagnostics = async (sandbox, targetPath) => {
  */
 const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledger = null } = {}) => {
   const maxListLines = highContext ? 60 : 35;
-  const maxListChars = highContext ? 1800 : 850;
-  const maxFindFiles = highContext ? 40 : 25;
-  const maxSearchMatches = highContext ? 30 : 18;
-  const maxSearchChars = highContext ? 2400 : 1050;
-  const maxReadLines = highContext ? 150 : 70;
-  const maxReadChars = highContext ? 4500 : 1650;
-  const maxCmdChars = highContext ? 2200 : 1000;
+  const maxListChars = highContext ? 2400 : 850;
+  const maxFindFiles = highContext ? 50 : 25;
+  const maxSearchMatches = highContext ? 35 : 18;
+  const maxSearchChars = highContext ? 3500 : 1200;
+  const maxReadLines = highContext ? 350 : 120;
+  const maxReadChars = highContext ? 14000 : 4000;
+  const maxCmdChars = highContext ? 3500 : 1200;
 
   const getSandbox = (config) => boundSandbox || config?.configurable?.sandbox;
 
@@ -1347,7 +1703,7 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       if (ledger?.searches) ledger.searches.add(queryKey);
       if (log) await log(`Tool: ${queryKey}`, "info");
       const cleanPattern = pattern.replace(/[*?]/g, "");
-      const cmd = `find ${shellQuote(target)} -maxdepth 6 -type f -iname ${shellQuote(`*${cleanPattern}*`)} -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/build*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.map' | sed 's|^${REPO_DIR}/||' | sort | head -n ${maxFindFiles}`;
+      const cmd = `find ${shellQuote(target)} -type f -iname ${shellQuote(`*${cleanPattern}*`)} -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' -not -path '*/build*' -not -path '*/__pycache__*' -not -name '*.lock' -not -name '*.map' | sed 's|^${REPO_DIR}/||' | sort | head -n ${maxFindFiles}`;
       const result = await runSandboxCommand(sandbox, cmd);
       const out = (result.stdout || "").trim();
       if (!out) return `No files matching "*${pattern}*" under ${relTarget}`;
@@ -1403,7 +1759,7 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
 
   const readFileTool = new DynamicStructuredTool({
     name: "read_file",
-    description: `Read numbered lines of a file (max ${maxReadLines} lines/call).`,
+    description: `Read numbered whole lines of a file (up to ${maxReadLines} lines / ~${maxReadChars} chars per call; reports exact last line returned and nextStartLine when more lines remain).`,
     schema: z.object({
       path: z.string(),
       startLine: z.number().int().min(1).default(1),
@@ -1413,24 +1769,46 @@ const createReadTools = (log, { sandbox: boundSandbox, highContext = false, ledg
       const sandbox = getSandbox(config);
       const target = resolveRepoPath(path);
       const start = Math.max(1, startLine);
-      const end = Math.min(start + (maxReadLines - 1), Math.max(start, endLine));
+      const requestedEnd = Math.min(start + (maxReadLines - 1), Math.max(start, endLine));
       const rel = target.replace(`${REPO_DIR}/`, "");
-      const readKey = `${rel}:${start}-${end}`;
-      if (ledger?.readCounts) {
-        const prevCount = ledger.readCounts.get(readKey) || 0;
-        ledger.readCounts.set(readKey, prevCount + 1);
-        if (prevCount >= 2) {
-          return `You ALREADY read ${readKey} ${prevCount} times earlier — stop re-reading the same lines! Either inspect a different file/layer (e.g. web frontend or app views/serializers) or apply your code fix now with edit_file.`;
-        }
-      }
-      if (ledger?.reads) ledger.reads.add(readKey);
-      if (log) await log(`Tool: read_file("${rel}", lines ${start}-${end})`, "info");
+      if (ledger?.reads) ledger.reads.add(`${rel}:${start}-${requestedEnd}`);
+      if (log) await log(`Tool: read_file("${rel}", lines ${start}-${requestedEnd})`, "info");
+
       const countRes = await runSandboxCommand(sandbox, `wc -l < ${shellQuote(target)} 2>/dev/null || echo 0`);
       const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
-      const result = await runSandboxCommand(sandbox, `nl -ba ${shellQuote(target)} | sed -n '${start},${end}p'`);
-      const out = (result.stdout || result.stderr || "(empty)").trim();
-      const header = `File: ${rel} (lines ${start}-${Math.min(end, totalLines || end)} of ${totalLines || "?"})`;
-      return wrapUntrustedData("repo_file", `${header}\n${out}`.slice(0, maxReadChars));
+      const result = await runSandboxCommand(sandbox, `nl -ba ${shellQuote(target)} | sed -n '${start},${requestedEnd}p'`);
+      if (result.exitCode !== 0 && !result.stdout) {
+        return `Error reading ${rel}: ${(result.stderr || "file not found").trim()}`;
+      }
+
+      const rawOut = String(result.stdout || "").replace(/\r\n/g, "\n");
+      const rawLines = rawOut.endsWith("\n") ? rawOut.slice(0, -1).split("\n") : rawOut ? rawOut.split("\n") : [];
+
+      if (rawLines.length === 0) {
+        return `File: ${rel} (${totalLines || 0} lines) — no lines in range ${start}-${requestedEnd}.`;
+      }
+
+      // Accumulate WHOLE lines cleanly up to maxReadChars (never slice mid-line!)
+      const keptLines = [];
+      let usedChars = 0;
+      let truncatedByBudget = false;
+      for (const line of rawLines) {
+        const lineCost = line.length + 1;
+        if (keptLines.length > 0 && usedChars + lineCost > maxReadChars) {
+          truncatedByBudget = true;
+          break;
+        }
+        // Only if a single solitary line alone exceeds maxReadChars, cap that one line safely
+        const safeLine = keptLines.length === 0 && line.length > maxReadChars ? line.slice(0, maxReadChars) : line;
+        keptLines.push(safeLine);
+        usedChars += safeLine.length + 1;
+      }
+
+      const realEnd = start + keptLines.length - 1;
+      const hasMore = truncatedByBudget || (totalLines > 0 && realEnd < totalLines);
+      const nextHint = hasMore ? `, nextStartLine=${realEnd + 1}` : "";
+      const header = `File: ${rel} (lines ${start}-${realEnd} of ${totalLines || "?"}${nextHint})`;
+      return wrapUntrustedData("repo_file", `${header}\n${keptLines.join("\n")}`);
     },
   });
 
@@ -1472,6 +1850,10 @@ const agentState = {
     default: () => 0,
   },
   toolSteps: {
+    value: (x, y) => (y !== undefined ? y : x),
+    default: () => 0,
+  },
+  nudges: {
     value: (x, y) => (y !== undefined ? y : x),
     default: () => 0,
   },
@@ -1533,22 +1915,16 @@ const buildAgentGraph = ({
         return `Error: Could not read ${target}: ${readRes.stderr || "file not found"}`;
       }
       const existing = readRes.stdout || "";
-      const occurrences = existing.split(oldText).length - 1;
-      if (occurrences === 0) {
-        return `Error: oldText was not found in ${target}. Call read_file around the target lines and copy oldText verbatim.`;
+      const smart = applySmartEdit(existing, oldText, newText);
+      if (!smart.ok) {
+        return smart.error;
       }
-      if (occurrences > 1) {
-        return `Error: oldText matched ${occurrences} places in ${target}. Include 2-3 surrounding lines so the match is unique.`;
-      }
-      const updated = existing.replace(oldText, () => newText);
+      const updated = smart.content;
       if (updated === existing) {
         return "Error: File content did not change (no-op edit rejected). Apply a real code change.";
       }
       await sandbox.files.write(target, updated);
       const relPath = target.replace(`${REPO_DIR}/`, "");
-      for (const k of Array.from(ledger.readCounts.keys())) {
-        if (k.startsWith(`${relPath}:`)) ledger.readCounts.delete(k);
-      }
       if (modifiedFiles) {
         modifiedFiles.set(relPath, reason || "AI code fix");
       }
@@ -1584,9 +1960,6 @@ const buildAgentGraph = ({
       }
       await sandbox.files.write(target, content);
       const relPath = target.replace(`${REPO_DIR}/`, "");
-      for (const k of Array.from(ledger.readCounts.keys())) {
-        if (k.startsWith(`${relPath}:`)) ledger.readCounts.delete(k);
-      }
       if (modifiedFiles) {
         modifiedFiles.set(relPath, reason || "AI code fix");
       }
@@ -1604,14 +1977,84 @@ const buildAgentGraph = ({
   });
 
   const tools = [...readTools, editFileTool, writeFileTool];
+  const toolMap = new Map(tools.map((t) => [t.name, t]));
+  const MUTATING_TOOLS = new Set(["edit_file", "write_file", "run_command"]);
   const readFileOnlyTool = readTools.find((t) => t.name === "read_file");
   const fileOutlineOnlyTool = readTools.find((t) => t.name === "file_outline");
   const gitDiffOnlyTool = readTools.find((t) => t.name === "get_git_diff");
   const implToolsWithRead = [fileOutlineOnlyTool, readFileOnlyTool, editFileTool, writeFileTool, gitDiffOnlyTool].filter(Boolean);
   // Zero escape hatches in FINAL IMPLEMENTATION PHASE — only edit_file and write_file allowed!
   const editOnlyTools = [editFileTool, writeFileTool].filter(Boolean);
-  const toolNode = new ToolNode(tools);
+  let activeAllowedToolNames = new Set(tools.map((t) => t.name));
   let lastLoggedImplAttempt = -1;
+
+  // Custom Tool Executor:
+  // 1. Enforces active tool locks AT EXECUTION TIME (blocks rogue calls to unoffered tools!)
+  // 2. Runs contiguous read-only tool calls in parallel, while executing mutating tools
+  //    (edit_file, write_file, run_command) strictly ONE AT A TIME in exact order!
+  const executeToolsNode = async (state, config) => {
+    const lastMessage = state.messages[state.messages.length - 1];
+    const toolCalls = Array.isArray(lastMessage?.tool_calls) ? lastMessage.tool_calls : [];
+    if (toolCalls.length === 0) return { messages: [] };
+
+    const invokeSingleCall = async (tc) => {
+      const toolId = tc.id || `call_${Date.now()}`;
+      if (!activeAllowedToolNames.has(tc.name)) {
+        const allowedList = Array.from(activeAllowedToolNames).join(", ") || "(none)";
+        await log(`Blocked locked tool call "${tc.name}" (allowed right now: ${allowedList})`, "warning");
+        return new ToolMessage({
+          tool_call_id: toolId,
+          name: tc.name || "unknown",
+          content: `Error: Tool "${tc.name}" is locked in this phase and not allowed. Allowed tools right now: ${allowedList}.`,
+        });
+      }
+      const toolObj = toolMap.get(tc.name);
+      if (!toolObj) {
+        return new ToolMessage({
+          tool_call_id: toolId,
+          name: tc.name || "unknown",
+          content: `Error: Unknown tool "${tc.name}".`,
+        });
+      }
+      try {
+        const output = await toolObj.invoke(tc.args || {}, config);
+        return new ToolMessage({
+          tool_call_id: toolId,
+          name: tc.name,
+          content: typeof output === "string" ? output : JSON.stringify(output),
+        });
+      } catch (err) {
+        return new ToolMessage({
+          tool_call_id: toolId,
+          name: tc.name,
+          content: `Error executing ${tc.name}: ${err?.message || String(err)}`,
+        });
+      }
+    };
+
+    const results = new Array(toolCalls.length);
+    let idx = 0;
+    while (idx < toolCalls.length) {
+      if (MUTATING_TOOLS.has(toolCalls[idx].name)) {
+        // Mutating tool: run strictly one at a time, in order!
+        results[idx] = await invokeSingleCall(toolCalls[idx]);
+        idx++;
+      } else {
+        // Contiguous batch of read-only calls: run in parallel!
+        const batchStart = idx;
+        while (idx < toolCalls.length && !MUTATING_TOOLS.has(toolCalls[idx].name)) {
+          idx++;
+        }
+        const batch = toolCalls.slice(batchStart, idx);
+        const batchResults = await Promise.all(batch.map((tc) => invokeSingleCall(tc)));
+        for (let b = 0; b < batchResults.length; b++) {
+          results[batchStart + b] = batchResults[b];
+        }
+      }
+    }
+
+    return { messages: results };
+  };
 
   // 2. Define Developer Node (The AI)
   const developerNode = async (state, config) => {
@@ -1729,12 +2172,31 @@ Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in 
           : inImplPhase
             ? implToolsWithRead
             : tools;
+    activeAllowedToolNames = new Set(activeTools.map((t) => t.name));
     const compacted = compactMessages(systemPrompt, state.messages, modelPool.primaryBudget);
     const response = await modelPool.invoke({ messages: compacted, tools: activeTools, log });
 
     return {
       messages: [response],
       toolSteps: stepInAttempt,
+    };
+  };
+
+  // Nudge Node: when the model stops with prose only and zero edits, ask it directly for the edit
+  // WITHOUT running verification or burning an attempt!
+  const nudgeNode = async (state) => {
+    const nextNudge = (state.nudges || 0) + 1;
+    await log(
+      `Agent stopped without editing (nudge ${nextNudge}/2) — prompting it to apply the code edit without using an attempt.`,
+      "info"
+    );
+    return {
+      nudges: nextNudge,
+      messages: [
+        new HumanMessage(
+          "You stopped without editing any files. Do not only describe the fix — call `edit_file` or `write_file` right now to apply the concrete code change."
+        ),
+      ],
     };
   };
 
@@ -1776,11 +2238,10 @@ Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in 
     const counts = parseTestCounts(logs, testsPassed);
     let reviewMissing = [];
 
-    // Senior Code-Review Completeness Gate: before accepting an OSS patch, review the actual git diff
-    // against the full issue description so incomplete / wrong-layer / unsafe patches get sent back for completion.
-    if (passed && enableReviewGate && attemptNumber < MAX_ATTEMPTS) {
-      const diffRes = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && git diff`, 15000);
-      const diffText = (diffRes.stdout || "").trim();
+    // Senior Code-Review Completeness Gate: runs on EVERY passing attempt (including the last attempt —
+    // NEVER accept a rejected patch on the last attempt!). Includes newly created untracked files too.
+    if (passed && enableReviewGate) {
+      const diffText = await buildFullDiffForReview(sandbox);
       if (diffText) {
         const verdict = await reviewPatchWithCritic({
           modelPool,
@@ -1789,11 +2250,16 @@ Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in 
           modifiedFiles: modifiedList,
           log,
         });
-        if (!verdict.approved && verdict.missing.length > 0) {
+        if (verdict.status === "REJECTED" && verdict.missing.length > 0) {
           passed = false;
           reviewMissing = verdict.missing;
           await log(
-            `Code Review Gate REJECTED incomplete patch (Attempt #${attemptNumber}): ${reviewMissing.join(" | ")}`,
+            `Code Review Gate REJECTED patch (Attempt #${attemptNumber}): ${reviewMissing.join(" | ")}`,
+            "warning"
+          );
+        } else if (verdict.status === "NOT_REVIEWED") {
+          await log(
+            `Code Review Gate NOT REVIEWED (${verdict.reason || "reviewer unavailable"}) — continuing with verified checks.`,
             "warning"
           );
         } else {
@@ -1864,6 +2330,7 @@ Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in 
       isFixed: passed,
       attempts: attemptNumber,
       toolSteps: 0,
+      nudges: 0,
       messages: !passed ? [new HumanMessage(feedbackMsg)] : [],
     };
   };
@@ -1879,6 +2346,10 @@ Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in 
     ) {
       return "tools";
     }
+    const editedSoFar = boundAllModifiedFiles ? boundAllModifiedFiles.size : 0;
+    if (requireRealChanges && editedSoFar === 0 && state.toolSteps < maxToolSteps && (state.nudges || 0) < 2) {
+      return "nudge";
+    }
     return "tester";
   };
 
@@ -1891,9 +2362,11 @@ Workflow (max ${maxToolSteps} turns/attempt — batch independent tool calls in 
   // 5. Build Graph
   const workflow = new StateGraph({ channels: agentState })
     .addNode("developer", developerNode)
-    .addNode("tools", toolNode)
+    .addNode("tools", executeToolsNode)
+    .addNode("nudge", nudgeNode)
     .addNode("tester", testerNode)
     .addEdge("tools", "developer")
+    .addEdge("nudge", "developer")
     .addConditionalEdges("developer", shouldContinue)
     .addConditionalEdges("tester", testRouter)
     .addEdge(START, startWithDeveloper ? "developer" : "tester");
@@ -2159,12 +2632,16 @@ module.exports = {
   extractIssueSignals,
   preLocalizeIssueFiles,
   reviewPatchWithCritic,
+  buildFullDiffForReview,
+  applySmartEdit,
+  validateGeminiModelsLive,
   getModelChain,
   getGeminiModelChain,
   getUnifiedModelSpecs,
   estimateTokens,
   runSandboxCommand,
   REPO_DIR,
+  GEMINI_COMPLETION_TOKENS,
   DEFAULT_GROQ_MODELS,
   DEFAULT_GEMINI_MODELS,
 };

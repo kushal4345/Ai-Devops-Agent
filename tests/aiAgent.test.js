@@ -288,7 +288,7 @@ describe('Gemini native integration & multi-provider pool', () => {
     }
   });
 
-  test('fails over from Gemini to Groq and auto-compacts for Groq token budget', async () => {
+  test('fails over from Gemini to Groq when context fits Groq budget without shrinking', async () => {
     const seen = [];
     const pool = createModelPool({
       models: ['gemini-3.5-flash', 'openai/gpt-oss-20b'],
@@ -306,24 +306,15 @@ describe('Gemini native integration & multi-provider pool', () => {
       }),
     });
 
-    const bulky = 'line\n'.repeat(1200);
     const msgs = [
       new SystemMessage('Sys'),
-      new HumanMessage('Solve bug'),
-      new AIMessage({ content: '', tool_calls: [{ id: '1', name: 'read_file', args: { path: 'a.js' } }] }),
-      new ToolMessage({ tool_call_id: '1', name: 'read_file', content: bulky }),
-      new AIMessage({ content: '', tool_calls: [{ id: '2', name: 'read_file', args: { path: 'b.js' } }] }),
-      new ToolMessage({ tool_call_id: '2', name: 'read_file', content: bulky }),
-      new AIMessage({ content: '', tool_calls: [{ id: '3', name: 'read_file', args: { path: 'c.js' } }] }),
-      new ToolMessage({ tool_call_id: '3', name: 'read_file', content: bulky }),
+      new HumanMessage('Solve small bug in src/a.js'),
     ];
 
     const res = await pool.invoke({ messages: msgs, tools: [] });
     expect(res.content).toBe('Recovered on Groq fallback');
     expect(seen[0].provider).toBe('gemini');
     expect(seen[1].provider).toBe('groq');
-    expect(seen[1].msgCount).toBeLessThan(seen[0].msgCount);
-    expect(seen[1].totalChars).toBeLessThan(seen[0].totalChars);
   });
 });
 
@@ -907,7 +898,7 @@ describe('runAgent end-to-end ToolNode execution', () => {
     expect(calls).toEqual(['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'openai/gpt-oss-120b']);
   });
 
-  test('blocks identical read_file loop after 2 repeats and resets after edit_file', async () => {
+  test('allows repeated read_file calls without ALREADY-read refusal and sees updated content after edit_file', async () => {
     const files = { '/home/user/repo/src/x.js': 'const x = 1;\n' };
     const mockSandbox = {
       commands: {
@@ -930,7 +921,7 @@ describe('runAgent end-to-end ToolNode execution', () => {
     let thirdReadResp = '';
     let postEditReadResp = '';
     const mockPool = {
-      specs: [{ id: 'gemini/gemini-4-helium', provider: 'gemini', model: 'gemini-4-helium', maxInputTokens: 28000 }],
+      specs: [{ id: 'gemini/gemini-helium', provider: 'gemini', model: 'gemini-helium', maxInputTokens: 28000 }],
       primaryBudget: 28000,
       invoke: async ({ messages }) => {
         turn++;
@@ -948,7 +939,6 @@ describe('runAgent end-to-end ToolNode execution', () => {
           });
         }
         if (turn === 5) {
-          // Re-reading after edit should be allowed again (counter reset!)
           return new AIMessage({
             content: '',
             tool_calls: [{ id: 'r4', name: 'read_file', args: { path: 'src/x.js', startLine: 1, endLine: 20 }, type: 'tool_call' }],
@@ -968,7 +958,8 @@ describe('runAgent end-to-end ToolNode execution', () => {
     });
 
     expect(res.isFixed).toBe(true);
-    expect(thirdReadResp).toContain('You ALREADY read src/x.js:1-20 2 times earlier');
+    expect(thirdReadResp).not.toMatch(/ALREADY read/i);
+    expect(thirdReadResp).toContain('const x = 1;');
     expect(postEditReadResp).toContain('const x = 2;');
   });
 
