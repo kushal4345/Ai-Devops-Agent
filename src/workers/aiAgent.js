@@ -15,9 +15,9 @@ const DEFAULT_GROQ_MODELS = [
   "qwen/qwen3.8-27b",
 ];
 
-// Conservative per-call input budget so prompt + completion stays safely under Groq's 8,000 TPM limit
-const MAX_INPUT_TOKEN_BUDGET = 4800;
-const MAX_COMPLETION_TOKENS = 3072;
+// Tight per-call input budget (~2,000-2,400 tokens) so 3x 8,000 TPM buckets sustain 12-15 turns/min
+const MAX_INPUT_TOKEN_BUDGET = 2400;
+const MAX_COMPLETION_TOKENS = 1536;
 const MAX_TOOL_STEPS_PER_ATTEMPT = 10;
 
 const getReasoningEffortForModel = (modelName) => {
@@ -253,7 +253,7 @@ const compactMessages = (systemPrompt, messages, maxTokens = MAX_INPUT_TOKEN_BUD
   const turns = groupMessageTurns(messages);
   if (turns.length === 0) return [systemPrompt];
 
-  const keepFullFromTurn = Math.max(1, turns.length - 4);
+  const keepFullFromTurn = Math.max(1, turns.length - 2);
 
   const compactedTurns = turns.map((group, turnIdx) => {
     if (turnIdx >= keepFullFromTurn || turnIdx === 0) {
@@ -264,12 +264,12 @@ const compactMessages = (systemPrompt, messages, maxTokens = MAX_INPUT_TOKEN_BUD
       const type = getMessageType(msg);
       if (type === "tool") {
         const text = extractTextContent(msg.content);
-        if (text.length > 240) {
-          const firstLine = text.split("\n")[0].slice(0, 120);
+        if (text.length > 160) {
+          const firstLine = text.split("\n")[0].slice(0, 100);
           return new ToolMessage({
             tool_call_id: msg.tool_call_id,
             name: msg.name,
-            content: `[Earlier ${msg.name || "tool"} output compacted (${text.length} chars): ${firstLine} — re-run tool if needed]`,
+            content: `[Earlier ${msg.name || "tool"} compacted (${text.length}c): ${firstLine}]`,
           });
         }
       }
@@ -411,17 +411,18 @@ const createGroqModelPool = ({
   };
 
   const invoke = async ({ messages, tools = [], log }) => {
-    const estTokens = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
-    const maxAttempts = Math.max(models.length * 2, 4);
+    let activeMessages = messages;
+    const maxAttempts = Math.max(models.length * 3, 6);
 
     let lastErr;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const estTokens = activeMessages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
       const { modelName, waitMs } = pickBestModel(estTokens);
       if (waitMs > 0) {
-        const cappedWait = Math.min(waitMs, 35000);
+        const cappedWait = Math.min(waitMs, 40000);
         if (log) {
           await log(
-            `All Groq model buckets busy — pausing ${Math.round(cappedWait / 1000)}s before retrying ${modelName}...`,
+            `All Groq model buckets cooling down — pausing ${Math.round(cappedWait / 1000)}s before retrying ${modelName}...`,
             "warning"
           );
         }
@@ -442,7 +443,7 @@ const createGroqModelPool = ({
           })();
 
       try {
-        const response = await client.invoke(messages);
+        const response = await client.invoke(activeMessages);
         const actualTokens = response?.usage_metadata?.total_tokens;
         const outTokens = estimateMessageTokens(response);
         recordUsage(modelName, actualTokens || estTokens + outTokens);
@@ -467,18 +468,36 @@ const createGroqModelPool = ({
         const isTransient = status === 503 || status === 502 || msg.includes("overloaded");
 
         if ((isRateLimit || isParseGlitch || isTransient) && attempt < maxAttempts - 1) {
-          const match = msg.match(/try again in ([\d.]+)s/i);
-          const cooldownSec = isParseGlitch ? 5 : match ? Math.ceil(parseFloat(match[1])) + 2 : 20;
+          const waitMatch = msg.match(/try again in ([\d.]+)s/i);
+          const usageMatch = msg.match(/Limit (\d+),\s*Used (\d+),\s*Requested (\d+)/i);
+          const reqTooBig =
+            status === 413 ||
+            (usageMatch && parseInt(usageMatch[3], 10) >= parseInt(usageMatch[1], 10));
+
+          // If a single request itself is too large, aggressively re-compact to 1500 tokens
+          if (reqTooBig && activeMessages.length > 2) {
+            activeMessages = compactMessages(activeMessages[0], activeMessages.slice(1), 1500);
+          }
+
+          const cooldownSec = isParseGlitch
+            ? 5
+            : waitMatch
+              ? Math.ceil(parseFloat(waitMatch[1])) + 3
+              : 20;
           state.get(modelName).cooldownUntil = Date.now() + Math.min(cooldownSec, 45) * 1000;
-          // Rotate index to next model
-          currentIndex = (currentIndex + 1) % models.length;
-          const nextCandidate = models[currentIndex];
+          // Advance pointer so pickBestModel checks other models first
+          currentIndex = (models.indexOf(modelName) + 1) % models.length;
+          const nextReady = pickBestModel(estTokens);
+
           if (log) {
-            const reasonLabel = isParseGlitch ? "output parse glitch" : "rate limit";
+            const detail = usageMatch
+              ? ` (Used ${usageMatch[2]} + Req ${usageMatch[3]} / ${usageMatch[1]})`
+              : "";
+            const reasonLabel = isParseGlitch ? "output parse glitch" : `rate limit${detail}`;
             await log(
-              nextCandidate !== modelName
-                ? `Groq ${reasonLabel} on ${modelName} — switching immediately to fallback model ${nextCandidate}`
-                : `Groq ${reasonLabel} on ${modelName} — retrying in ${cooldownSec}s...`,
+              nextReady.waitMs === 0 && nextReady.modelName !== modelName
+                ? `Groq ${reasonLabel} on ${modelName} — switching immediately to ${nextReady.modelName}`
+                : `Groq ${reasonLabel} on ${modelName} — cooling down ${cooldownSec}s`,
               "warning"
             );
           }
@@ -509,9 +528,9 @@ const resolveRepoPath = (inputPath) => {
 const createReadTools = (log) => {
   const listDirTool = new DynamicStructuredTool({
     name: "list_directory",
-    description: "List files and folders in a directory (excluding node_modules and .git)",
+    description: "List files in a directory.",
     schema: z.object({
-      path: z.string().default(REPO_DIR).describe("Directory path relative to repo root or absolute"),
+      path: z.string().default(REPO_DIR),
     }),
     func: async ({ path }, config) => {
       const sandbox = config.configurable.sandbox;
@@ -519,73 +538,70 @@ const createReadTools = (log) => {
       if (log) await log(`Tool: list_directory("${target.replace(`${REPO_DIR}/`, "") || "."}")`, "info");
       const result = await runSandboxCommand(
         sandbox,
-        `find "${target}" -maxdepth 2 -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' | sed 's|^${REPO_DIR}/||' | head -n 50`
+        `find "${target}" -maxdepth 2 -not -path '*/node_modules*' -not -path '*/.git*' -not -path '*/dist*' -not -path '*/.next*' | sed 's|^${REPO_DIR}/||' | head -n 35`
       );
-      const out = (result.stdout || result.stderr || "(empty directory)").trim();
-      return out.slice(0, 1200);
+      const out = (result.stdout || result.stderr || "(empty)").trim();
+      return out.slice(0, 850);
     },
   });
 
   const searchCodeTool = new DynamicStructuredTool({
     name: "search_code",
-    description:
-      "Search for a keyword, function name, error message, or regex across the codebase. Always use this BEFORE read_file to locate exact files and line numbers with minimal tokens.",
+    description: "Grep for a pattern across files; returns file:line matches.",
     schema: z.object({
-      pattern: z.string().describe("Text or regex pattern to search for"),
-      path: z.string().optional().describe("Optional subdirectory or file to narrow search"),
+      pattern: z.string(),
+      path: z.string().optional(),
     }),
     func: async ({ pattern, path }, config) => {
       const sandbox = config.configurable.sandbox;
       const target = resolveRepoPath(path || REPO_DIR);
       if (log) await log(`Tool: search_code("${pattern}"${path ? `, "${path}"` : ""})`, "info");
       const safePattern = pattern.replace(/'/g, "'\\''");
-      const cmd = `grep -rn -I --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' -E '${safePattern}' "${target}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 20`;
+      const cmd = `grep -rn -I --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude='*.lock' --exclude='package-lock.json' --exclude='pnpm-lock.yaml' -E '${safePattern}' "${target}" 2>/dev/null | sed 's|^${REPO_DIR}/||' | head -n 15`;
       const result = await runSandboxCommand(sandbox, cmd);
       const out = (result.stdout || "").trim();
-      if (!out) return `No matches found for "${pattern}" in ${path || "."}`;
-      return out.slice(0, 1500);
+      if (!out) return `No matches for "${pattern}"`;
+      return out.slice(0, 950);
     },
   });
 
   const readFileTool = new DynamicStructuredTool({
     name: "read_file",
-    description:
-      "Read a numbered line range of a file (max 100 lines per call). Prefer reading only the relevant line range found by search_code instead of dumping whole files.",
+    description: "Read numbered lines of a file (max 70 lines/call).",
     schema: z.object({
-      path: z.string().describe("File path relative to repo root or absolute"),
-      startLine: z.number().int().min(1).default(1).describe("1-indexed start line"),
-      endLine: z.number().int().min(1).default(100).describe("1-indexed end line (max 100 lines per call)"),
+      path: z.string(),
+      startLine: z.number().int().min(1).default(1),
+      endLine: z.number().int().min(1).default(70),
     }),
-    func: async ({ path, startLine = 1, endLine = 100 }, config) => {
+    func: async ({ path, startLine = 1, endLine = 70 }, config) => {
       const sandbox = config.configurable.sandbox;
       const target = resolveRepoPath(path);
       const start = Math.max(1, startLine);
-      const end = Math.min(start + 99, Math.max(start, endLine));
+      const end = Math.min(start + 69, Math.max(start, endLine));
       const rel = target.replace(`${REPO_DIR}/`, "");
       if (log) await log(`Tool: read_file("${rel}", lines ${start}-${end})`, "info");
       const countRes = await runSandboxCommand(sandbox, `wc -l < "${target}" 2>/dev/null || echo 0`);
       const totalLines = parseInt((countRes.stdout || "0").trim(), 10) || 0;
       const result = await runSandboxCommand(sandbox, `nl -ba "${target}" | sed -n '${start},${end}p'`);
-      const out = (result.stdout || result.stderr || "(empty file)").trim();
+      const out = (result.stdout || result.stderr || "(empty)").trim();
       const header = `File: ${rel} (lines ${start}-${Math.min(end, totalLines || end)} of ${totalLines || "?"})`;
-      return `${header}\n${out}`.slice(0, 2600);
+      return `${header}\n${out}`.slice(0, 1650);
     },
   });
 
   const runCommandTool = new DynamicStructuredTool({
     name: "run_command",
-    description: `Run a focused shell command inside ${REPO_DIR} (e.g., targeted single-file test, linter, git diff)`,
+    description: "Run a short shell command in repo root.",
     schema: z.object({ command: z.string() }),
     func: async ({ command }, config) => {
       const sandbox = config.configurable.sandbox;
       if (log) await log(`Tool: run_command("${command.slice(0, 80)}")`, "info");
       const result = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${command}`);
       const output = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
-      // Keep the tail of command output since errors/test summaries appear at the end
-      if (output.length > 1800) {
-        return `...[truncated ${output.length - 1800} chars]...\n${output.slice(-1800)}`;
+      if (output.length > 1000) {
+        return `...[truncated]...\n${output.slice(-1000)}`;
       }
-      return output || `Command exited with code ${result.exitCode}`;
+      return output || `Exit ${result.exitCode}`;
     },
   });
 
@@ -633,13 +649,12 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog,
 
   const editFileTool = new DynamicStructuredTool({
     name: "edit_file",
-    description:
-      "Make a targeted search-and-replace edit to an existing file (PREFERRED over write_file — saves tokens and preserves untouched lines). oldText must match the existing file exactly.",
+    description: "Replace exact oldText with newText in an existing file.",
     schema: z.object({
-      path: z.string().describe("File path relative to repo root or absolute"),
-      oldText: z.string().describe("Exact snippet currently in the file to replace"),
-      newText: z.string().describe("Replacement code snippet"),
-      reason: z.string().optional().describe("Short explanation of why this edit was made"),
+      path: z.string(),
+      oldText: z.string(),
+      newText: z.string(),
+      reason: z.string().optional(),
     }),
     func: async ({ path, oldText, newText, reason }, config) => {
       const sandbox = config.configurable.sandbox;
@@ -672,12 +687,11 @@ const buildAgentGraph = ({ testCommand, startWithDeveloper, issueContext, onLog,
 
   const writeFileTool = new DynamicStructuredTool({
     name: "write_file",
-    description:
-      "Create a brand-new file or overwrite a very small file (<80 lines). For editing existing files, ALWAYS prefer edit_file.",
+    description: "Create a new file (use edit_file for existing files).",
     schema: z.object({
       path: z.string(),
       content: z.string(),
-      reason: z.string().optional().describe("Short explanation of why this file was created/updated"),
+      reason: z.string().optional(),
     }),
     func: async ({ path, content, reason }, config) => {
       const sandbox = config.configurable.sandbox;
@@ -727,7 +741,7 @@ Title: ${issueContext.issueTitle || "User-supplied issue"}
 
 Workflow rules (follow strictly — max ${MAX_TOOL_STEPS_PER_ATTEMPT} tool calls per attempt):
 1. Use search_code FIRST to find relevant files and line numbers. Do NOT repeatedly search or re-read files you already saw.
-2. Use read_file with startLine/endLine (max 100 lines) only on the exact target lines.
+2. Use read_file with startLine/endLine (max 70 lines) only on the exact target lines.
 3. Apply your fix quickly using edit_file (exact search-and-replace) once you understand the cause.
 4. When done, stop calling tools and respond with:
    **What the Issue Was:** ...
@@ -887,9 +901,9 @@ const runAgent = async (sandbox, options = {}) => {
 
   const initialHumanMessage = issueContext
     ? new HumanMessage(
-        `Solve issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n\nDescription:\n${(issueContext.issueBody || "").slice(0, 2200)}\n\nBaseline status:\n${initialLogs.slice(-900)}`
+        `Issue ${issueContext.issueNumber ? `#${issueContext.issueNumber}` : ""}: "${issueContext.issueTitle || "Issue"}".\n${(issueContext.issueBody || "").slice(0, 1000)}\nBaseline: ${initialLogs.slice(-450)}`
       )
-    : new HumanMessage(`Initial tests failed. Tail of logs:\n${initialLogs.slice(-1600)}`);
+    : new HumanMessage(`Tests failed:\n${initialLogs.slice(-1100)}`);
 
   const initialState = {
     sandbox,

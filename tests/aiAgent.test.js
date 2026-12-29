@@ -108,7 +108,7 @@ describe('compactMessages', () => {
     // System + Human + 5 turns (10 messages) = 12 messages
     expect(compacted).toHaveLength(12);
     // Turn 1 bulky ToolMessage (index 3) should be compacted into a short stub
-    expect(compacted[3].content).toContain('[Earlier read_file output compacted');
+    expect(compacted[3].content).toContain('[Earlier read_file compacted');
     expect(compacted[3].content.length).toBeLessThan(260);
     // Latest ToolMessage (last item) stays intact in full
     expect(compacted[compacted.length - 1].content).toBe('latest file content here');
@@ -147,5 +147,40 @@ describe('createGroqModelPool', () => {
     // Must switch instantaneously without sleeping
     expect(elapsed).toBeLessThan(1000);
     expect(DEFAULT_GROQ_MODELS).toContain('openai/gpt-oss-120b');
+  });
+
+  test('aggressively re-compacts oversized requests when Groq returns 413 or Requested >= Limit', async () => {
+    const receivedLengths = [];
+    const pool = createGroqModelPool({
+      models: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'],
+      modelFactory: (modelName) => ({
+        invoke: async (msgs) => {
+          receivedLengths.push(msgs.length);
+          if (modelName === 'openai/gpt-oss-20b') {
+            const err = new Error('413 Request too large: Limit 8000, Used 0, Requested 9200');
+            err.status = 413;
+            throw err;
+          }
+          return new AIMessage('Succeeded after compaction');
+        },
+      }),
+    });
+
+    const bulky = 'x'.repeat(2500);
+    const msgs = [
+      new SystemMessage('Sys'),
+      new HumanMessage('Fix issue'),
+      new AIMessage({ content: '', tool_calls: [{ id: '1', name: 'read_file', args: { path: 'a.js' } }] }),
+      new ToolMessage({ tool_call_id: '1', name: 'read_file', content: bulky }),
+      new AIMessage({ content: '', tool_calls: [{ id: '2', name: 'read_file', args: { path: 'b.js' } }] }),
+      new ToolMessage({ tool_call_id: '2', name: 'read_file', content: bulky }),
+      new AIMessage({ content: '', tool_calls: [{ id: '3', name: 'read_file', args: { path: 'c.js' } }] }),
+      new ToolMessage({ tool_call_id: '3', name: 'read_file', content: bulky }),
+    ];
+
+    const res = await pool.invoke({ messages: msgs, tools: [] });
+    expect(res.content).toBe('Succeeded after compaction');
+    // Second call should have fewer messages after aggressive re-compaction to 1500 tokens
+    expect(receivedLengths[1]).toBeLessThan(receivedLengths[0]);
   });
 });
