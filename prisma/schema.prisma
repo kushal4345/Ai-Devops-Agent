@@ -69,22 +69,51 @@ enum JobStatus {
   CANCELLED
 }
 
+enum JobType {
+  CI_FIX
+  OSS_SOLVE_ISSUE
+  OSS_FIND_ISSUE
+}
+
 model Job {
-  id             String     @id @default(uuid())
-  userId         String
-  repositoryId   String
-  branch         String               // Which branch to analyse e.g. "main"
-  status         JobStatus  @default(QUEUED)
-  attemptCount   Int        @default(0) // How many fix-cycles have been tried
-  createdAt      DateTime   @default(now())
-  startedAt      DateTime?            // When the worker first picked it up
-  completedAt    DateTime?            // When it finally succeeded or gave up
+  id                    String     @id @default(uuid())
+  userId                String
+  repositoryId          String
+  branch                String               // Which branch to analyse e.g. "main"
+  jobType               JobType    @default(CI_FIX)
+  status                JobStatus  @default(QUEUED)
+  attemptCount          Int        @default(0) // How many fix-cycles have been tried
+
+  // Open-source contribution metadata (optional for CI_FIX jobs)
+  upstreamFullName      String?              // e.g. "original-owner/repo"
+  upstreamDefaultBranch String?              // e.g. "main"
+  targetPrRepo          String?              // "upstream" | "fork"
+  autoCommentIssue      Boolean    @default(true)
+  autoCreateIssue       Boolean    @default(false)
+  auditFocus            String?              // Focus area for OSS_FIND_ISSUE
+
+  issueNumber           Int?
+  issueTitle            String?
+  issueBody             String?
+  issueUrl              String?
+
+  // Outputs produced by the agent
+  prUrl                 String?
+  prNumber              Int?
+  prBranch              String?
+  issueSummary          String?              // Plain-English breakdown of the issue & fix
+  issueCommentUrl       String?
+  discoveredIssues      Json?                // Array of discovered issues for OSS_FIND_ISSUE
+
+  createdAt             DateTime   @default(now())
+  startedAt             DateTime?            // When the worker first picked it up
+  completedAt           DateTime?            // When it finally succeeded or gave up
 
   // Relations
-  user           User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  repository     Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
-  jobAttempts    JobAttempt[]
-  ciRuns         CIRun[]
+  user                  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  repository            Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  jobAttempts           JobAttempt[]
+  ciRuns                CIRun[]
 }
 
 // =====================================================================

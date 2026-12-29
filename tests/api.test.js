@@ -24,6 +24,9 @@ jest.mock('../src/workers/jobQueue', () => ({
 }));
 
 jest.mock('../src/utils/prismaClient', () => ({
+  user: {
+    findUnique: jest.fn().mockResolvedValue({ githubAccessToken: 'gho_test_token' }),
+  },
   repository: {
     upsert: jest.fn().mockResolvedValue({ id: 'repo-1' }),
   },
@@ -31,11 +34,23 @@ jest.mock('../src/utils/prismaClient', () => ({
     create: jest.fn().mockResolvedValue({ id: 'job-1', status: 'QUEUED' }),
     findFirst: jest.fn(),
     findMany: jest.fn().mockResolvedValue([]),
+    update: jest.fn().mockResolvedValue({ id: 'job-1' }),
   },
+}));
+
+jest.mock('../src/services/githubService', () => ({
+  getAccessToken: jest.fn(),
+  getUserProfile: jest.fn(),
+  getRepositoryDetails: jest.fn(),
+  getRepositoryIssues: jest.fn(),
+  createPullRequest: jest.fn(),
+  createIssueComment: jest.fn(),
+  createIssue: jest.fn(),
 }));
 
 const app = require('../src/app');
 const prisma = require('../src/utils/prismaClient');
+const githubService = require('../src/services/githubService');
 
 describe('Backend API', () => {
   const validToken = jwt.sign({ userId: 'user-1' }, process.env.JWT_ACCESS_SECRET, { expiresIn: '15m' });
@@ -94,5 +109,151 @@ describe('Backend API', () => {
     expect(res.status).toBe(200);
     expect(res.body.logs).toHaveLength(1);
     expect(res.body.logs[0].message).toBe('Test log');
+  });
+
+  test('POST /api/jobs validates OSS_SOLVE_ISSUE requires issueTitle or issueBody', async () => {
+    const res = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${validToken}`)
+      .send({
+        githubRepoId: 456,
+        name: 'oss-repo',
+        fullName: 'forkuser/oss-repo',
+        branch: 'main',
+        jobType: 'OSS_SOLVE_ISSUE',
+      });
+
+    expect(res.status).toBe(400);
+  });
+
+  test('POST /api/jobs creates OSS_SOLVE_ISSUE job with upstream & comment options', async () => {
+    const res = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${validToken}`)
+      .send({
+        githubRepoId: 456,
+        name: 'oss-repo',
+        fullName: 'forkuser/oss-repo',
+        branch: 'main',
+        htmlUrl: 'https://github.com/forkuser/oss-repo',
+        jobType: 'OSS_SOLVE_ISSUE',
+        upstreamFullName: 'maintainer/oss-repo',
+        upstreamDefaultBranch: 'main',
+        targetPrRepo: 'upstream',
+        autoCommentIssue: true,
+        issueNumber: 42,
+        issueTitle: 'Fix crash on empty config',
+        issueBody: 'App throws TypeError when config is missing',
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.jobType).toBe('OSS_SOLVE_ISSUE');
+    expect(prisma.job.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          jobType: 'OSS_SOLVE_ISSUE',
+          upstreamFullName: 'maintainer/oss-repo',
+          issueNumber: 42,
+          autoCommentIssue: true,
+        }),
+      })
+    );
+  });
+
+  test('POST /api/jobs creates OSS_FIND_ISSUE job with auditFocus', async () => {
+    const res = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${validToken}`)
+      .send({
+        githubRepoId: 789,
+        name: 'oss-repo',
+        fullName: 'forkuser/oss-repo',
+        branch: 'main',
+        jobType: 'OSS_FIND_ISSUE',
+        upstreamFullName: 'maintainer/oss-repo',
+        auditFocus: 'Security vulnerabilities and auth bypasses',
+        autoCreateIssue: false,
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.jobType).toBe('OSS_FIND_ISSUE');
+  });
+
+  test('GET /api/github/repos/:owner/:repoName/upstream-issues returns upstream parent issues', async () => {
+    githubService.getRepositoryDetails.mockResolvedValueOnce({
+      id: 200,
+      name: 'oss-repo',
+      full_name: 'forkuser/oss-repo',
+      default_branch: 'main',
+      html_url: 'https://github.com/forkuser/oss-repo',
+      fork: true,
+      owner: { login: 'forkuser' },
+      parent: {
+        id: 100,
+        name: 'oss-repo',
+        full_name: 'maintainer/oss-repo',
+        default_branch: 'main',
+        html_url: 'https://github.com/maintainer/oss-repo',
+        description: 'Upstream OSS repo',
+        open_issues_count: 5,
+        stargazers_count: 120,
+        owner: { login: 'maintainer' },
+      },
+    });
+
+    githubService.getRepositoryIssues.mockResolvedValueOnce([
+      {
+        id: 1,
+        number: 17,
+        title: 'Handle missing env variable gracefully',
+        body: 'Crashes on startup when REDIS_URL is omitted.',
+        state: 'open',
+        html_url: 'https://github.com/maintainer/oss-repo/issues/17',
+        user: { login: 'reporter', avatar_url: null },
+        comments: 2,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-02T00:00:00Z',
+        labels: [{ name: 'bug', color: 'd73a4a' }],
+      },
+    ]);
+
+    const res = await request(app)
+      .get('/api/github/repos/forkuser/oss-repo/upstream-issues')
+      .set('Authorization', `Bearer ${validToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.upstream.fullName).toBe('maintainer/oss-repo');
+    expect(res.body.issues).toHaveLength(1);
+    expect(res.body.issues[0].number).toBe(17);
+  });
+
+  test('POST /api/github/repos/:owner/:repoName/issues creates issue and updates job', async () => {
+    githubService.createIssue.mockResolvedValueOnce({
+      number: 99,
+      title: 'Unhandled null check in auth',
+      html_url: 'https://github.com/maintainer/oss-repo/issues/99',
+      state: 'open',
+    });
+
+    prisma.job.findFirst.mockResolvedValueOnce({
+      id: 'job-find-1',
+      issueUrl: null,
+      discoveredIssues: [{ title: 'Unhandled null check in auth', severity: 'high' }],
+    });
+
+    const res = await request(app)
+      .post('/api/github/repos/maintainer/oss-repo/issues')
+      .set('Authorization', `Bearer ${validToken}`)
+      .send({
+        title: 'Unhandled null check in auth',
+        body: 'Detailed bug report body',
+        labels: ['bug'],
+        jobId: 'job-find-1',
+        issueIndex: 0,
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.number).toBe(99);
+    expect(prisma.job.update).toHaveBeenCalled();
   });
 });

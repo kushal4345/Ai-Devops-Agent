@@ -46,16 +46,65 @@ const getUserProfile = async (accessToken) => {
   };
 };
 
+const githubHeaders = (token) => ({
+  Authorization: `Bearer ${token}`,
+  Accept: 'application/vnd.github.v3+json',
+});
+
+const getRepositoryDetails = async ({ token, owner, repo }) => {
+  const { data } = await axios.get(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { headers: githubHeaders(token) }
+  );
+  return data;
+};
+
+const getRepositoryIssues = async ({ token, owner, repo, state = 'open', page = 1, perPage = 30 }) => {
+  const { data } = await axios.get(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`,
+    {
+      params: {
+        state,
+        sort: 'updated',
+        direction: 'desc',
+        per_page: perPage,
+        page,
+      },
+      headers: githubHeaders(token),
+    }
+  );
+
+  // GitHub's /issues endpoint includes pull requests — filter them out
+  return data.filter((item) => !item.pull_request);
+};
+
 const createPullRequest = async ({ token, owner, repo, title, body, head, base }) => {
   const { data } = await axios.post(
-    `https://api.github.com/repos/${owner}/${repo}/pulls`,
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
     { title, body, head, base },
-    {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github.v3+json',
-      },
-    }
+    { headers: githubHeaders(token) }
+  );
+  return data;
+};
+
+const createIssueComment = async ({ token, owner, repo, issueNumber, body }) => {
+  const { data } = await axios.post(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments`,
+    { body },
+    { headers: githubHeaders(token) }
+  );
+  return data;
+};
+
+const createIssue = async ({ token, owner, repo, title, body, labels }) => {
+  const payload = { title, body };
+  if (Array.isArray(labels) && labels.length > 0) {
+    payload.labels = labels;
+  }
+  const { data } = await axios.post(
+    `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`,
+    payload,
+    { headers: githubHeaders(token) }
   );
   return data;
 };
@@ -63,5 +112,9 @@ const createPullRequest = async ({ token, owner, repo, title, body, head, base }
 module.exports = {
   getAccessToken,
   getUserProfile,
+  getRepositoryDetails,
+  getRepositoryIssues,
   createPullRequest,
+  createIssueComment,
+  createIssue,
 };

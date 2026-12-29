@@ -1,10 +1,31 @@
 const prisma = require('../utils/prismaClient');
 const { jobQueue, redisConnection } = require('../workers/jobQueue');
 
+const VALID_JOB_TYPES = ['CI_FIX', 'OSS_SOLVE_ISSUE', 'OSS_FIND_ISSUE'];
+
 // POST /api/jobs
-// Called when the user selects a repository and clicks "Start Analysis"
+// Called when the user starts CI analysis, OSS issue solving, or OSS issue discovery
 const createJob = async (req, res) => {
-  const { githubRepoId, name, fullName, defaultBranch, isPrivate, htmlUrl, branch } = req.body;
+  const {
+    githubRepoId,
+    name,
+    fullName,
+    defaultBranch,
+    isPrivate,
+    htmlUrl,
+    branch,
+    jobType = 'CI_FIX',
+    upstreamFullName,
+    upstreamDefaultBranch,
+    targetPrRepo,
+    autoCommentIssue = true,
+    autoCreateIssue = false,
+    auditFocus,
+    issueNumber,
+    issueTitle,
+    issueBody,
+    issueUrl,
+  } = req.body;
   const userId = req.user.userId; // Comes from verifyToken middleware
 
   // --- Validation ---
@@ -12,9 +33,21 @@ const createJob = async (req, res) => {
     return res.status(400).json({ error: 'Missing required repository details or branch.' });
   }
 
+  if (!VALID_JOB_TYPES.includes(jobType)) {
+    return res.status(400).json({ error: `Invalid jobType. Must be one of: ${VALID_JOB_TYPES.join(', ')}` });
+  }
+
+  if (jobType === 'OSS_SOLVE_ISSUE' && !issueTitle && !issueBody) {
+    return res.status(400).json({ error: 'An issue title or description is required to solve an open-source issue.' });
+  }
+
+  const parsedIssueNumber =
+    issueNumber !== undefined && issueNumber !== null && issueNumber !== ''
+      ? parseInt(issueNumber, 10)
+      : null;
+
   try {
     // Step 1: Upsert the repository in PostgreSQL
-    // If it exists (by githubRepoId), update it. If not, create it.
     const repository = await prisma.repository.upsert({
       where: { githubRepoId },
       update: {
@@ -22,7 +55,7 @@ const createJob = async (req, res) => {
         fullName,
         defaultBranch: defaultBranch || 'main',
         isPrivate: !!isPrivate,
-        htmlUrl,
+        htmlUrl: htmlUrl || `https://github.com/${fullName}`,
       },
       create: {
         userId,
@@ -31,41 +64,50 @@ const createJob = async (req, res) => {
         fullName,
         defaultBranch: defaultBranch || 'main',
         isPrivate: !!isPrivate,
-        htmlUrl,
+        htmlUrl: htmlUrl || `https://github.com/${fullName}`,
       },
     });
 
     // Step 2: Create the Job record in PostgreSQL with status QUEUED
-    // This is our permanent record. It lives in the database forever.
     const job = await prisma.job.create({
       data: {
         userId,
         repositoryId: repository.id,
         branch,
+        jobType,
         status: 'QUEUED',
+        upstreamFullName: upstreamFullName || null,
+        upstreamDefaultBranch: upstreamDefaultBranch || null,
+        targetPrRepo: targetPrRepo === 'fork' ? 'fork' : 'upstream',
+        autoCommentIssue: Boolean(autoCommentIssue),
+        autoCreateIssue: Boolean(autoCreateIssue),
+        auditFocus: auditFocus ? String(auditFocus).slice(0, 500) : null,
+        issueNumber: Number.isNaN(parsedIssueNumber) ? null : parsedIssueNumber,
+        issueTitle: issueTitle ? String(issueTitle).trim() : null,
+        issueBody: issueBody ? String(issueBody).trim() : null,
+        issueUrl: issueUrl || null,
       },
     });
 
-    console.log(`[JobController] Job ${job.id} created in PostgreSQL with status QUEUED`);
+    console.log(`[JobController] Job ${job.id} (${jobType}) created in PostgreSQL with status QUEUED`);
 
     // Step 3: Push the job into Redis via BullMQ
-    // We only pass the IDs — the worker will look up full details from the DB.
     await jobQueue.add('process-repo-job', {
       jobId: job.id,
       repositoryId: repository.id,
       branch,
+      jobType,
     });
 
     console.log(`[JobController] Job ${job.id} pushed to BullMQ (Redis)`);
 
     // Step 4: Respond immediately to the user with the jobId
-    // The user doesn't wait for the analysis — it runs in the background!
     return res.status(201).json({
-      message: 'Job created successfully! Analysis has started in the background.',
+      message: 'Job created successfully! Agent execution has started in the background.',
       jobId: job.id,
+      jobType,
       status: job.status,
     });
-
   } catch (err) {
     console.error('[JobController] Error creating job:', err);
     return res.status(500).json({ error: 'Failed to create job.' });
@@ -82,7 +124,16 @@ const getJobStatus = async (req, res) => {
     const job = await prisma.job.findFirst({
       where: { id: jobId, userId }, // Only allow users to see their own jobs
       include: {
-        repository: { select: { name: true, fullName: true, htmlUrl: true } },
+        repository: {
+          select: {
+            githubRepoId: true,
+            name: true,
+            fullName: true,
+            defaultBranch: true,
+            isPrivate: true,
+            htmlUrl: true,
+          },
+        },
         jobAttempts: {
           orderBy: { attemptNumber: 'asc' },
           include: {

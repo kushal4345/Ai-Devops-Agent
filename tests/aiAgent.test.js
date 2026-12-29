@@ -1,4 +1,4 @@
-const { parseTestCounts } = require('../src/workers/aiAgent');
+const { parseTestCounts, parseDiscoveredIssues } = require('../src/workers/aiAgent');
 
 describe('parseTestCounts', () => {
   test('parses Jest test summary', () => {
@@ -28,5 +28,38 @@ describe('parseTestCounts', () => {
       failedTests: 0,
       skippedTests: 0,
     });
+  });
+});
+
+describe('parseDiscoveredIssues', () => {
+  test('parses fenced JSON issue array and normalizes fields', () => {
+    const raw = [
+      'Here are the discovered issues:',
+      '```json',
+      JSON.stringify([
+        {
+          title: 'Unhandled null token in authMiddleware',
+          severity: 'HIGH',
+          category: 'security',
+          files: ['src/middlewares/authMiddleware.js'],
+          summary: 'Missing null guard crashes server when header is malformed.',
+          reproduction: 'Send Authorization: Bearer with empty token.',
+          suggestedFix: 'Validate token presence before jwt.verify.',
+        },
+      ]),
+      '```',
+    ].join('\n');
+
+    const parsed = parseDiscoveredIssues(raw);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].title).toBe('Unhandled null token in authMiddleware');
+    expect(parsed[0].severity).toBe('high');
+    expect(parsed[0].files).toEqual(['src/middlewares/authMiddleware.js']);
+    expect(parsed[0].body).toContain('### Summary');
+    expect(parsed[0].labels).toEqual(['security']);
+  });
+
+  test('returns empty array on unparseable output', () => {
+    expect(parseDiscoveredIssues('No JSON here')).toEqual([]);
   });
 });
