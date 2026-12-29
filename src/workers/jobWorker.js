@@ -17,6 +17,13 @@ const {
 const { watchAndFixPullRequestCI } = require('./ciMonitor');
 const { solve: solveWithEngine } = require('./solverEngine');
 const {
+  syncFromLatestUpstream,
+  discoverVerificationCommands,
+  extractFailureSignatures,
+  createRealVerifier,
+  stageFixFilesOnly,
+} = require('./verifier');
+const {
   shellQuote,
   validateGitRef,
   redactSecrets,
@@ -128,136 +135,9 @@ const detectProjectCommands = async (sandbox) => {
 };
 
 /**
- * Build a smart verification runner that handles monorepos gracefully:
- * - For standard repos with working test tools, runs the full testCmd.
- * - For monorepos or when `turbo`/deps couldn't install cleanly in sandbox,
- *   runs package-scoped tests for modified files or syntax validation on touched files.
+ * Verification now lives in ./verifier.js (createRealVerifier, syncFromLatestUpstream,
+ * discoverVerificationCommands, extractFailureSignatures, stageFixFilesOnly).
  */
-const createSmartVerifier = ({ projectInfo, turboMissing, isOssSolve }) => {
-  const { testCmd, packageManager, isMonorepo, language } = projectInfo;
-
-  return async (sandbox, modifiedFiles, log) => {
-    // Standard repository with healthy test runner
-    if (!turboMissing && !(isMonorepo && isOssSolve)) {
-      await log(`Running verification suite (${testCmd})...`, 'info');
-      const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${testCmd}`);
-      return { execution, command: testCmd };
-    }
-
-    // For monorepos: try to find the nearest workspace package.json for modified files
-    if (language === 'Node.js' && modifiedFiles.length > 0 && !turboMissing) {
-      const firstFile = modifiedFiles[0];
-      const pkgLookup = await runSandboxCommand(
-        sandbox,
-        `node -e "
-const fs = require('fs');
-const path = require('path');
-let dir = path.dirname(path.resolve('${REPO_DIR}', ${JSON.stringify(firstFile)}));
-while (dir.startsWith('${REPO_DIR}') && dir !== '${REPO_DIR}') {
-  const pkgPath = path.join(dir, 'package.json');
-  if (fs.existsSync(pkgPath)) {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    if (pkg.scripts && pkg.scripts.test && !pkg.scripts.test.includes('no test specified')) {
-      console.log(JSON.stringify({ dir, name: pkg.name || '' }));
-      process.exit(0);
-    }
-  }
-  dir = path.dirname(dir);
-}
-"`
-      );
-
-      let scopedPkg = null;
-      try {
-        if ((pkgLookup.stdout || '').trim()) {
-          scopedPkg = JSON.parse(pkgLookup.stdout.trim());
-        }
-      } catch { }
-
-      if (scopedPkg?.name && packageManager === 'pnpm') {
-        const scopedCmd = `CI=true pnpm --filter ${shellQuote(scopedPkg.name)} test`;
-        await log(`Monorepo detected — running scoped package test (${scopedCmd})...`, 'info');
-        const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${scopedCmd}`);
-        return { execution, command: scopedCmd };
-      }
-      if (scopedPkg?.dir) {
-        const relDir = scopedPkg.dir.replace(`${REPO_DIR}/`, '');
-        const scopedCmd = `cd ${shellQuote(relDir)} && CI=true ${packageManager} test`;
-        await log(`Monorepo detected — running scoped package test (${scopedCmd})...`, 'info');
-        const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${scopedCmd}`);
-        return { execution, command: scopedCmd };
-      }
-    }
-
-    // Fallback static/lint/syntax verification on modified files when monorepo runner (e.g. turbo) is unavailable
-    const jsFiles = modifiedFiles.filter((f) => /\.(js|mjs|cjs)$/i.test(f));
-    const tsFiles = modifiedFiles.filter((f) => /\.(ts|tsx)$/i.test(f));
-    const pyFiles = modifiedFiles.filter((f) => /\.py$/i.test(f));
-
-    if (pyFiles.length > 0) {
-      const quotedPy = pyFiles.map((f) => shellQuote(f)).join(' ');
-      // Real compile check + AST unused-import check on added imports + ruff/flake8 if available in sandbox
-      const pyAstUnusedCheck = `python3 -c '
-import ast, subprocess, sys
-files = sys.argv[1:]
-errs = []
-for f in files:
-    if f.endswith("__init__.py"): continue
-    diff = subprocess.run(["git", "diff", "--unified=0", "--", f], capture_output=True, text=True).stdout
-    added_lines = set()
-    cur = 0
-    for line in diff.splitlines():
-        if line.startswith("@@"):
-            plus = line.split("+")[1].split(" ")[0]
-            cur = int(plus.split(",")[0])
-        elif line.startswith("+") and not line.startswith("+++"):
-            added_lines.add(cur)
-            cur += 1
-    with open(f, "r", encoding="utf-8") as fh:
-        tree = ast.parse(fh.read(), filename=f)
-    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and getattr(node, "lineno", 0) in added_lines:
-            for alias in node.names:
-                if alias.name == "*": continue
-                bound = alias.asname or alias.name.split(".")[0]
-                if bound not in used:
-                    errs.append(f"{f}:{node.lineno}: F401 newly added import \"{bound}\" is unused")
-if errs:
-    print("\\n".join(errs))
-    sys.exit(1)
-' ${quotedPy}`;
-      const checkCmd = `python3 -m py_compile ${quotedPy} && ${pyAstUnusedCheck} && (command -v ruff >/dev/null 2>&1 && ruff check ${quotedPy} || true)`;
-      await log(`Running Python syntax & lint check on modified files (${pyFiles.join(', ')})...`, 'info');
-      const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${checkCmd}`);
-      return { execution, command: `py_compile + unused-import/lint check (${pyFiles.join(', ')})` };
-    }
-
-    if (jsFiles.length > 0) {
-      const checkCmd = jsFiles.map((f) => `node --check ${shellQuote(f)}`).join(' && ');
-      await log(`Running syntax check on modified JS files (${checkCmd})...`, 'info');
-      const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${checkCmd}`);
-      return { execution, command: checkCmd };
-    }
-
-    if (tsFiles.length > 0) {
-      const quotedTs = tsFiles.map((f) => shellQuote(f)).join(' ');
-      const eslintCheck = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && test -x ./node_modules/.bin/eslint`);
-      if (eslintCheck.exitCode === 0) {
-        const lintCmd = `./node_modules/.bin/eslint ${quotedTs}`;
-        await log(`Running ESLint on modified TypeScript files (${tsFiles.join(', ')})...`, 'info');
-        const execution = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && ${lintCmd}`);
-        return { execution, command: lintCmd };
-      }
-    }
-
-    // Check git diff non-empty for TypeScript/other files when full monorepo toolchain isn't installed
-    const diffCmd = 'git diff --stat';
-    await log(`Monorepo test runner unavailable in sandbox — verifying clean git diff (${diffCmd})...`, 'info');
-    const execution = await runSandboxCommand(sandbox, `cd ${REPO_DIR} && ${diffCmd}`);
-    return { execution, command: diffCmd };
-  };
-};
 
 const jobWorker = new Worker(
   'JobQueue',
@@ -351,14 +231,25 @@ const jobWorker = new Worker(
         }
         // Always ensure origin URL inside sandbox has NO embedded credentials
         await stripRemoteToken(sandbox, REPO_DIR, cleanCloneUrl, runSandboxCommand);
-        const baseShaRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git rev-parse HEAD`);
-        const baseSha = (baseShaRes.stdout || '').trim() || null;
+
+        // Item 17: Start from the latest upstream default branch, not a stale fork branch
+        const syncInfo = await syncFromLatestUpstream(sandbox, {
+          repoFullName: repo.fullName,
+          upstreamFullName: dbJob.upstreamFullName,
+          upstreamDefaultBranch: dbJob.upstreamDefaultBranch,
+          branch: safeBranch,
+          token,
+          runCmd: runSandboxCommand,
+          log: (msg, level) => appendJobLog(jobId, msg, level),
+        });
+        const baseSha = syncInfo.baseSha;
 
         await prisma.job.update({
           where: { id: jobId },
           data: { status: 'ANALYZING' },
         });
         const projectInfo = await detectProjectCommands(sandbox);
+        const discoveredCommands = await discoverVerificationCommands(sandbox, runSandboxCommand);
         const {
           language,
           packageManager = 'npm',
@@ -369,15 +260,13 @@ const jobWorker = new Worker(
           usesTurbo = false,
         } = projectInfo;
 
-        let turboMissing = false;
         let skipRootBaseline = false;
 
         if ((isOssFind || isOssSolve) && isMonorepo) {
           skipRootBaseline = true;
-          turboMissing = true;
           await appendJobLog(
             jobId,
-            `Detected ${language} ${packageManager} monorepo — skipping full workspace install for fast ${isOssFind ? 'audit' : 'issue solving'} (scoped/syntax verification enabled).`
+            `Detected ${language} ${packageManager} monorepo — will install and verify ONLY affected package(s) (discovered config sources: ${discoveredCommands.sources.join(', ') || 'defaults'}).`
           );
         } else {
           await appendJobLog(
@@ -400,11 +289,10 @@ const jobWorker = new Worker(
               `cd ${REPO_DIR} && (test -x ./node_modules/.bin/turbo || command -v turbo >/dev/null 2>&1)`
             );
             if (turboCheck.exitCode !== 0) {
-              turboMissing = true;
               skipRootBaseline = true;
               await appendJobLog(
                 jobId,
-                'Turborepo CLI (`turbo`) is unavailable after sandbox install — switching to scoped package/syntax verification.',
+                'Turborepo CLI (`turbo`) unavailable — switching to affected-package verification.',
                 'warning'
               );
             }
@@ -424,14 +312,15 @@ const jobWorker = new Worker(
         let initialLogs = '';
         let isFixed = true;
         let initialCounts = { totalTests: 0, passedTests: 0, failedTests: 0, skippedTests: 0, parsedFromRunner: false };
+        let baselineFailures = new Set();
 
         if (skipRootBaseline) {
           await appendJobLog(
             jobId,
-            'Monorepo detected — skipping full-repo baseline suite; agent will inspect targeted files and run scoped verification.',
+            'Monorepo detected — affected-package lint, typecheck, and test checks will run on touched packages.',
             'info'
           );
-          initialLogs = `Monorepo (${packageManager}). Full root test suite skipped; scoped verification will run after edits.`;
+          initialLogs = `Monorepo (${packageManager}). Scoped affected-package verification will run after edits.`;
         } else {
           await appendJobLog(jobId, `Running baseline checks (${testCmd})...`);
           const startTime = Date.now();
@@ -440,9 +329,24 @@ const jobWorker = new Worker(
           initialLogs = `${execution.stdout || ''}\n${execution.stderr || ''}`.trim();
           isFixed = execution.exitCode === 0;
           initialCounts = parseTestCounts(initialLogs, isFixed);
+          if (!isFixed) {
+            baselineFailures = extractFailureSignatures(initialLogs);
+            if (baselineFailures.size > 0) {
+              await appendJobLog(
+                jobId,
+                `Recorded ${baselineFailures.size} pre-existing baseline failure signature(s) — only NEW regressions will be rejected.`,
+                'info'
+              );
+            }
+          }
         }
 
-        const verifyFn = createSmartVerifier({ projectInfo, turboMissing, isOssSolve });
+        const verifyFn = createRealVerifier({
+          projectInfo,
+          discoveredCommands,
+          baselineFailures,
+          isOssSolve,
+        });
 
         // ============================================================
         // MODE A: OSS_FIND_ISSUE — Audit codebase & discover/raise issues
@@ -725,7 +629,10 @@ const jobWorker = new Worker(
               `cd ${shellQuote(REPO_DIR)} && git config user.name ${shellQuote(gitAuthor)} && git config user.email ${shellQuote(gitEmail)}`
             );
             await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git checkout -b ${shellQuote(safeFixBranch)}`);
-            await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git add -A`);
+            const stageRes = await stageFixFilesOnly(sandbox, REPO_DIR, modifiedFiles, runSandboxCommand);
+            if (!stageRes.ok) {
+              throw new Error(`Selective staging failed: ${stageRes.error}`);
+            }
 
             const safeCommitTitle = String(dbJob.issueTitle || 'resolve failing tests').replace(/[\r\n]+/g, ' ').trim().slice(0, 72);
             const commitMessage = isOssSolve

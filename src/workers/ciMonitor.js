@@ -2,6 +2,7 @@ const defaultPrisma = require('../utils/prismaClient');
 const defaultGithubService = require('../services/githubService');
 const { runAgent: defaultRunAgent, runSandboxCommand, REPO_DIR } = require('./aiAgent');
 const { solve: defaultSolve } = require('./solverEngine');
+const { stageFixFilesOnly } = require('./verifier');
 const {
   shellQuote,
   validateGitRef,
@@ -495,7 +496,21 @@ const watchAndFixPullRequestCI = async ({
       });
     }
 
-    await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git add -A`);
+    const stageRes = await stageFixFilesOnly(
+      sandbox,
+      REPO_DIR,
+      fixResult?.modifiedFiles || [],
+      runSandboxCommand
+    );
+    if (!stageRes.ok) {
+      const errMsg = `CI fix round ${ciFixRoundsUsed}/${maxRounds} had no valid fix files to stage (${stageRes.error}).`;
+      if (log) await log(errMsg, 'warning');
+      if (ciFixRoundsUsed >= maxRounds) {
+        throw new Error(`PR #${prNumber} CI pipeline is still failing after reaching the maximum limit of ${maxRounds} automated fix rounds (${failureDetails.summary}).`);
+      }
+      pendingCiFailureDetails = failureDetails;
+      continue;
+    }
     const safeCheckList = (failureDetails.failedNames || [])
       .join(', ')
       .replace(/[\r\n]+/g, ' ')

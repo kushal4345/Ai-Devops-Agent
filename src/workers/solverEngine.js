@@ -274,14 +274,16 @@ const solve = async ({
           let verifyRes;
           const started = Date.now();
           if (typeof verifyFn === 'function') {
-            verifyRes = await verifyFn(sandbox, applied.modifiedFiles);
+            const pathList = applied.modifiedFiles.map((f) => (typeof f === 'string' ? f : f.filePath));
+            verifyRes = await verifyFn(sandbox, pathList, onLog || (async () => {}));
           } else {
             const cmdRes = await runSandboxCmd(sandbox, `cd ${shellQuote(REPO_DIR)} && ${testCommand}`);
-            verifyRes = { ...cmdRes, command: testCommand };
+            verifyRes = { execution: cmdRes, command: testCommand };
           }
+          const execRes = verifyRes?.execution || verifyRes || {};
           const durationMs = Date.now() - started;
-          const verifyOutput = `${verifyRes?.stdout || ''}\n${verifyRes?.stderr || ''}`.trim();
-          const passed = verifyRes?.exitCode === 0;
+          const verifyOutput = `${execRes.stdout || ''}\n${execRes.stderr || ''}`.trim();
+          const passed = execRes.exitCode === 0;
           const counts = parseTestCounts(verifyOutput, passed);
 
           if (onAttempt) {
