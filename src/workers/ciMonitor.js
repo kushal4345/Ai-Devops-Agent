@@ -1,6 +1,7 @@
 const defaultPrisma = require('../utils/prismaClient');
 const defaultGithubService = require('../services/githubService');
 const { runAgent: defaultRunAgent, runSandboxCommand, REPO_DIR } = require('./aiAgent');
+const { solve: defaultSolve } = require('./solverEngine');
 const {
   shellQuote,
   validateGitRef,
@@ -194,6 +195,10 @@ const watchAndFixPullRequestCI = async ({
   prUrl,
   fixBranch,
   initialSha,
+  baseSha = null,
+  repoInfo = null,
+  previousInteractionId = null,
+  environmentId = null,
   testCmd,
   verifyFn,
   issueContext = null,
@@ -203,6 +208,7 @@ const watchAndFixPullRequestCI = async ({
   prisma = defaultPrisma,
   githubService = defaultGithubService,
   runAgent = defaultRunAgent,
+  solveFn = null,
   sleep = defaultSleep,
   pollIntervalMs = DEFAULT_CI_POLL_INTERVAL_MS,
   initialAppearTimeoutMs = DEFAULT_CI_INITIAL_APPEAR_TIMEOUT_MS,
@@ -213,6 +219,8 @@ const watchAndFixPullRequestCI = async ({
   let ciFixRoundsUsed = 0;
   let currentAttemptOffset = attemptOffset;
   let pendingCiFailureDetails = null;
+  let activeInteractionId = previousInteractionId || null;
+  let activeEnvironmentId = environmentId || null;
 
   const ensureSandboxAlive = async () => {
     try {
@@ -364,62 +372,96 @@ const watchAndFixPullRequestCI = async ({
 
     let latestAttemptNum = currentAttemptOffset;
     let fixResult = null;
-    try {
-      fixResult = await runAgent(sandbox, {
-        testCommand: testCmd,
-        initialLogs: failureDetails.logs,
-        verifyFn,
-        issueContext,
-        ciFailureContext: {
-          prNumber,
-          prUrl,
-          round: ciFixRoundsUsed,
-          maxRounds,
-          failedNames: failureDetails.failedNames,
-          failureLogs: failureDetails.logs,
-          originalIssueTitle: issueContext?.issueTitle || '',
-        },
-        onLog: log,
-        onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, failureType, modifiedFiles: files }) => {
-          const dbAttemptNumber = currentAttemptOffset + attemptNumber;
-          latestAttemptNum = dbAttemptNumber;
-          if (prisma?.jobAttempt?.create) {
-            await prisma.jobAttempt.create({
-              data: {
-                jobId,
-                attemptNumber: dbAttemptNumber,
-                status: passed ? 'SUCCESS' : 'FAILED',
-                failureType: passed ? null : failureType || 'CI_FAILURE',
-                errorSummary: passed ? null : `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${logs.slice(-900)}`,
-                completedAt: new Date(),
-                testRuns: {
-                  create: {
-                    totalTests: counts.totalTests,
-                    passedTests: counts.passedTests,
-                    failedTests: counts.failedTests,
-                    skippedTests: counts.skippedTests,
-                    durationMs: runMs,
-                    status: passed ? 'PASSED' : 'FAILED',
-                  },
-                },
-                aiFixes: {
-                  create: files.map((f) => ({
-                    filePath: f.filePath,
-                    description: `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${f.description}`,
-                    status: passed ? 'APPLIED' : 'FAILED',
-                  })),
-                },
+    const onAttempt = async ({ attemptNumber, passed, durationMs: runMs, logs, counts, failureType, modifiedFiles: files }) => {
+      const dbAttemptNumber = currentAttemptOffset + attemptNumber;
+      latestAttemptNum = dbAttemptNumber;
+      if (prisma?.jobAttempt?.create) {
+        await prisma.jobAttempt.create({
+          data: {
+            jobId,
+            attemptNumber: dbAttemptNumber,
+            status: passed ? 'SUCCESS' : 'FAILED',
+            failureType: passed ? null : failureType || 'CI_FAILURE',
+            errorSummary: passed ? null : `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${logs.slice(-900)}`,
+            completedAt: new Date(),
+            testRuns: {
+              create: {
+                totalTests: counts.totalTests,
+                passedTests: counts.passedTests,
+                failedTests: counts.failedTests,
+                skippedTests: counts.skippedTests,
+                durationMs: runMs,
+                status: passed ? 'PASSED' : 'FAILED',
               },
-            });
-          }
-          if (prisma?.job?.update) {
-            await prisma.job.update({
-              where: { id: jobId },
-              data: { attemptCount: dbAttemptNumber },
-            });
-          }
-        },
-      });
+            },
+            aiFixes: {
+              create: files.map((f) => ({
+                filePath: f.filePath,
+                description: `[CI Round ${ciFixRoundsUsed}/${maxRounds}] ${f.description}`,
+                status: passed ? 'APPLIED' : 'FAILED',
+              })),
+            },
+          },
+        });
+      }
+      if (prisma?.job?.update) {
+        await prisma.job.update({
+          where: { id: jobId },
+          data: { attemptCount: dbAttemptNumber },
+        });
+      }
+    };
+
+    const ciFailurePayload = {
+      prNumber,
+      prUrl,
+      round: ciFixRoundsUsed,
+      maxRounds,
+      summary: failureDetails.summary,
+      failedNames: failureDetails.failedNames,
+      logs: failureDetails.logs,
+      failureLogs: failureDetails.logs,
+      originalIssueTitle: issueContext?.issueTitle || '',
+    };
+
+    try {
+      const useCustomRunAgentDirectly = runAgent !== defaultRunAgent && !solveFn;
+      if (useCustomRunAgentDirectly) {
+        fixResult = await runAgent(sandbox, {
+          testCommand: testCmd,
+          initialLogs: failureDetails.logs,
+          verifyFn,
+          issueContext,
+          ciFailureContext: ciFailurePayload,
+          onLog: log,
+          onAttempt,
+        });
+      } else {
+        const solver = solveFn || defaultSolve;
+        const solved = await solver({
+          repo: repoInfo || { fullName: `${prOwner}/${prRepoName}`, isPrivate: false },
+          baseSha: baseSha || currentSha,
+          issue: issueContext,
+          ciFailure: ciFailurePayload,
+          sandbox,
+          testCommand: testCmd,
+          initialLogs: failureDetails.logs,
+          verifyFn,
+          previousInteractionId: activeInteractionId,
+          environmentId: activeEnvironmentId,
+          onLog: log,
+          onAttempt,
+          builtinFn: runAgent,
+        });
+        activeInteractionId = solved?.interactionId || activeInteractionId;
+        activeEnvironmentId = solved?.environmentId || activeEnvironmentId;
+        fixResult = {
+          isFixed: Boolean(solved?.isFixed),
+          modifiedFiles: solved?.modifiedFiles || [],
+          issueSummary: solved?.summary || '',
+          blockedReason: solved?.blockedReason || null,
+        };
+      }
     } catch (agentErr) {
       currentAttemptOffset = latestAttemptNum;
       if (log) {

@@ -15,6 +15,7 @@ const {
   createIssue,
 } = require('../services/githubService');
 const { watchAndFixPullRequestCI } = require('./ciMonitor');
+const { solve: solveWithEngine } = require('./solverEngine');
 const {
   shellQuote,
   validateGitRef,
@@ -350,6 +351,8 @@ const jobWorker = new Worker(
         }
         // Always ensure origin URL inside sandbox has NO embedded credentials
         await stripRemoteToken(sandbox, REPO_DIR, cleanCloneUrl, runSandboxCommand);
+        const baseShaRes = await runSandboxCommand(sandbox, `cd ${shellQuote(REPO_DIR)} && git rev-parse HEAD`);
+        const baseSha = (baseShaRes.stdout || '').trim() || null;
 
         await prisma.job.update({
           where: { id: jobId },
@@ -595,9 +598,12 @@ const jobWorker = new Worker(
 
           let modifiedFiles = [];
           let issueSummary = '';
+          let blockedReason = null;
+          let solverInteractionId = null;
+          let solverEnvironmentId = null;
 
-          // In OSS_SOLVE_ISSUE mode we ALWAYS run the agent to solve the requested issue.
-          // In CI_FIX mode we only run the agent if initial tests failed.
+          // In OSS_SOLVE_ISSUE mode we ALWAYS run the solver to solve the requested issue.
+          // In CI_FIX mode we only run the solver if initial tests failed.
           if (isOssSolve || !isFixed) {
             await prisma.job.update({
               where: { id: jobId },
@@ -607,17 +613,21 @@ const jobWorker = new Worker(
             await appendJobLog(
               jobId,
               isOssSolve
-                ? `Invoking Open-Source AI Agent to solve ${dbJob.issueNumber ? `issue #${dbJob.issueNumber}` : 'reported issue'}: "${dbJob.issueTitle || 'Issue'}"...`
-                : 'Invoking LangGraph AI Agent to diagnose and fix failures...',
+                ? `Invoking solver engine for ${dbJob.issueNumber ? `issue #${dbJob.issueNumber}` : 'reported issue'}: "${dbJob.issueTitle || 'Issue'}"...`
+                : 'Invoking solver engine to diagnose and fix failures...',
               'warning'
             );
 
             let attemptOffset = latestAttemptNumber;
-            const finalState = await runAgent(sandbox, {
-              testCommand: testCmd,
-              initialLogs,
-              verifyFn,
-              issueContext: isOssSolve
+            const solveResult = await solveWithEngine({
+              repo: {
+                fullName: repo.fullName,
+                upstreamFullName: dbJob.upstreamFullName || repo.fullName,
+                cloneUrl: cleanCloneUrl,
+                isPrivate: Boolean(repo.isPrivate),
+              },
+              baseSha,
+              issue: isOssSolve
                 ? {
                     upstreamFullName: dbJob.upstreamFullName || repo.fullName,
                     issueNumber: dbJob.issueNumber,
@@ -625,6 +635,10 @@ const jobWorker = new Worker(
                     issueBody: dbJob.issueBody,
                   }
                 : null,
+              sandbox,
+              testCommand: testCmd,
+              initialLogs,
+              verifyFn,
               onLog: (msg, level) => appendJobLog(jobId, msg, level),
               onAttempt: async ({ attemptNumber, passed, durationMs: runMs, logs, counts, failureType, modifiedFiles: files }) => {
                 const dbAttemptNumber = attemptOffset + attemptNumber;
@@ -664,9 +678,20 @@ const jobWorker = new Worker(
               },
             });
 
-            isFixed = finalState.isFixed;
-            modifiedFiles = finalState.modifiedFiles || [];
-            issueSummary = finalState.issueSummary || '';
+            isFixed = solveResult.isFixed;
+            modifiedFiles = solveResult.modifiedFiles || [];
+            issueSummary = solveResult.summary || '';
+            blockedReason = solveResult.blockedReason || null;
+            solverInteractionId = solveResult.interactionId || null;
+            solverEnvironmentId = solveResult.environmentId || null;
+          }
+
+          if (blockedReason) {
+            await prisma.job.update({
+              where: { id: jobId },
+              data: { issueSummary: `Blocked: ${blockedReason}` },
+            });
+            throw new Error(`Issue blocked / not solvable from code: ${blockedReason}`);
           }
 
           if (!isFixed) {
@@ -838,6 +863,15 @@ const jobWorker = new Worker(
                   prUrl: pr.html_url,
                   fixBranch,
                   initialSha: commitSha,
+                  baseSha,
+                  repoInfo: {
+                    fullName: repo.fullName,
+                    upstreamFullName: dbJob.upstreamFullName || repo.fullName,
+                    cloneUrl: cleanCloneUrl,
+                    isPrivate: Boolean(repo.isPrivate),
+                  },
+                  previousInteractionId: solverInteractionId,
+                  environmentId: solverEnvironmentId,
                   testCmd,
                   verifyFn,
                   issueContext: isOssSolve
