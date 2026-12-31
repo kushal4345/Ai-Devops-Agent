@@ -737,7 +737,7 @@ const jobWorker = new Worker(
       return handleCIPollJob(job);
     }
 
-    const { jobId, repositoryId, branch } = job.data;
+    const { jobId, repositoryId, branch, autoApprovePr = false } = job.data;
 
     console.log(`[JobWorker] Picked up job ${jobId} for repo ${repositoryId} on branch ${branch}`);
     await appendJobLog(jobId, `Picked up job for branch "${branch}".`);
@@ -1426,7 +1426,10 @@ const jobWorker = new Worker(
 
                 // Human-in-the-Loop (HITL): By default, pause AFTER resolving & pushing the branch
                 // and ask explicit human permission before creating ANY Pull Request!
-                const requirePrApproval = String(process.env.REQUIRE_PR_APPROVAL ?? 'true').toLowerCase() !== 'false';
+                // Callers (e.g. MCP solve_file_issue) can opt-in to per-job autoApprovePr=true.
+                const requirePrApproval =
+                  !autoApprovePr &&
+                  String(process.env.REQUIRE_PR_APPROVAL ?? 'true').toLowerCase() !== 'false';
                 if (requirePrApproval) {
                   const prApprovalDraft = {
                     jobId,

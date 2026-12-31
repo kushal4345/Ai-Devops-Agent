@@ -6,15 +6,18 @@ require('dotenv').config();
 const authRoutes = require('./routes/auth');
 const githubRoutes = require('./routes/github');
 const jobRoutes = require('./routes/jobs');
+const mcpRouter = require('./mcp/mcpRouter');
 
 const app = express();
 
 // Trust first reverse proxy hop (Render / Vercel / Nginx) so req.ip and express-rate-limit read X-Forwarded-For safely
 app.set('trust proxy', 1);
 
-// Normalize FRONTEND_URL (supports single origin or comma-separated list, strips trailing slashes)
+// Normalize FRONTEND_URL (+ optional MCP_ALLOWED_ORIGINS), supports comma-separated origins & strips trailing slashes
 const parseAllowedOrigins = () => {
-    const raw = process.env.FRONTEND_URL || 'http://localhost:3000';
+    const raw = [process.env.FRONTEND_URL || 'http://localhost:3000', process.env.MCP_ALLOWED_ORIGINS || '']
+        .filter(Boolean)
+        .join(',');
     return raw
         .split(',')
         .map((u) => u.trim().replace(/\/+$/, ''))
@@ -42,6 +45,7 @@ app.use(cookieParser());
 app.use('/api/auth', authRoutes);
 app.use('/api/github', githubRoutes);
 app.use('/api/jobs', jobRoutes);
+app.use('/mcp', mcpRouter);
 
 // Basic health check route
 app.get('/health', (req, res) => {
