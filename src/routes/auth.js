@@ -8,6 +8,7 @@ router.get('/github', authLimiter, authController.githubLogin);
 router.get('/github/callback', authLimiter, authController.githubCallback);
 
 // Token Management
+router.post('/exchange', authLimiter, authController.exchangeCode);
 router.post('/refresh', authLimiter, authController.refresh);
 router.post('/logout', authController.logout);
 

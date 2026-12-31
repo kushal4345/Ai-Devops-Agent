@@ -30,13 +30,19 @@ const getUserProfile = async (accessToken) => {
   });
 
   // Fetch emails because the primary email might be hidden in the public profile
-  const { data: emails } = await axios.get('https://api.github.com/user/emails', {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-
-  const primaryEmail = emails.find((email) => email.primary)?.email;
+  let primaryEmail = profile.email || null;
+  try {
+    const { data: emails } = await axios.get('https://api.github.com/user/emails', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    if (Array.isArray(emails)) {
+      primaryEmail = emails.find((email) => email.primary)?.email || emails[0]?.email || primaryEmail;
+    }
+  } catch {
+    // Non-fatal: fall back to public profile.email (or null)
+  }
 
   return {
     githubId: profile.id.toString(),

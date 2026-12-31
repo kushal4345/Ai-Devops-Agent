@@ -1,9 +1,10 @@
 const axios = require('axios');
 const prisma = require('../utils/prismaClient');
 const githubService = require('../services/githubService');
+const { getClearCookieOptions } = require('./authController');
 
 // Helper function to handle GitHub API requests and handle 401s
-const fetchFromGitHub = async (url, token, res) => {
+const fetchFromGitHub = async (url, token, req, res) => {
   try {
     const response = await axios.get(url, {
       headers: {
@@ -15,8 +16,11 @@ const fetchFromGitHub = async (url, token, res) => {
   } catch (error) {
     if (error.response && error.response.status === 401) {
       // Token is invalid/expired. Log the user out immediately.
-      res.clearCookie('refreshToken');
-      return res.status(401).json({ error: 'GitHub token expired or invalid. Please log in again.' });
+      res.clearCookie('refreshToken', getClearCookieOptions(req));
+      return res.status(401).json({
+        error: 'GitHub token expired or invalid. Please log in again.',
+        code: 'GITHUB_TOKEN_INVALID',
+      });
     }
     throw error;
   }
@@ -43,7 +47,7 @@ const getRepositories = async (req, res) => {
 
     // Sort by updated time, descending to show recent repos first
     const url = `https://api.github.com/user/repos?sort=updated&direction=desc&per_page=${perPage}&page=${page}`;
-    const repos = await fetchFromGitHub(url, token, res);
+    const repos = await fetchFromGitHub(url, token, req, res);
     if (res.headersSent) return;
 
     // Filter by search term if provided
@@ -93,7 +97,7 @@ const getForkedRepositories = async (req, res) => {
     }
 
     const url = `https://api.github.com/user/repos?sort=updated&direction=desc&per_page=100&type=owner`;
-    const repos = await fetchFromGitHub(url, token, res);
+    const repos = await fetchFromGitHub(url, token, req, res);
     if (res.headersSent) return;
 
     let forked = repos.filter((repo) => repo.fork === true);
@@ -180,8 +184,11 @@ const getUpstreamIssues = async (req, res) => {
       repoDetails = await githubService.getRepositoryDetails({ token, owner, repo: repoName });
     } catch (error) {
       if (error.response?.status === 401) {
-        res.clearCookie('refreshToken');
-        return res.status(401).json({ error: 'GitHub token expired or invalid. Please log in again.' });
+        res.clearCookie('refreshToken', getClearCookieOptions(req));
+        return res.status(401).json({
+          error: 'GitHub token expired or invalid. Please log in again.',
+          code: 'GITHUB_TOKEN_INVALID',
+        });
       }
       throw error;
     }
@@ -315,8 +322,11 @@ const createGitHubIssue = async (req, res) => {
           body: body.trim(),
         });
       } else if (error.response?.status === 401) {
-        res.clearCookie('refreshToken');
-        return res.status(401).json({ error: 'GitHub token expired or invalid. Please log in again.' });
+        res.clearCookie('refreshToken', getClearCookieOptions(req));
+        return res.status(401).json({
+          error: 'GitHub token expired or invalid. Please log in again.',
+          code: 'GITHUB_TOKEN_INVALID',
+        });
       } else {
         throw error;
       }
@@ -382,7 +392,7 @@ const getBranches = async (req, res) => {
     }
 
     const url = `https://api.github.com/repos/${owner}/${repoName}/branches?per_page=100`;
-    const branches = await fetchFromGitHub(url, token, res);
+    const branches = await fetchFromGitHub(url, token, req, res);
     if (res.headersSent) return;
 
     const sanitizedBranches = branches.map((branch) => ({
